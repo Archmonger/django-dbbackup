@@ -13,7 +13,7 @@ import pytest
 from django.conf import settings
 from django.core.files import File
 from django.core.management.base import CommandError
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 
 from dbbackup import utils
 from dbbackup.db.base import get_connector
@@ -40,7 +40,7 @@ GPG_AVAILABLE = shutil.which("gpg") is not None
 
 
 @patch("dbbackup.management.commands._base.input", return_value="y")
-class DbrestoreCommandWithLocationTest(TestCase):
+class DbrestoreCommandWithLocationTest(TransactionTestCase):
     def setUp(self):
         self.dbbackup_command = DbbackupCommand()
         self.dbbackup_command.stdout = DEV_NULL
@@ -69,7 +69,7 @@ class DbrestoreCommandWithLocationTest(TestCase):
 
 
 @patch("dbbackup.management.commands._base.input", return_value="y")
-class DbrestoreCommandRestoreBackupTest(TestCase):
+class DbrestoreCommandRestoreBackupTest(TransactionTestCase):
     def setUp(self):
         self.command = DbrestoreCommand()
         self.command.stdout = DEV_NULL

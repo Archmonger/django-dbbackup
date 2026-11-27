@@ -2,7 +2,7 @@ from io import BytesIO
 from unittest.mock import mock_open, patch
 
 from django.db import connection
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 
 from dbbackup.db.sqlite import SqliteBackupConnector, SqliteConnector, SqliteCPConnector
 from tests.testapp.models import CharModel, TextModel
@@ -232,7 +232,7 @@ class SqliteCPConnectorTest(TestCase):
         connector.restore_dump(dump)
 
 
-class SqliteBackupConnectorTest(TestCase):
+class SqliteBackupConnectorTest(TransactionTestCase):
     def test_create_dump(self):
         connector = SqliteBackupConnector()
         dump = connector.create_dump()
@@ -244,6 +244,23 @@ class SqliteBackupConnectorTest(TestCase):
         connector = SqliteBackupConnector()
         dump = connector.create_dump()
         connector.restore_dump(dump)
+
+    def set_journal_mode(self, mode):
+        with connection.cursor() as cursor:
+            cursor.execute(f"PRAGMA journal_mode={mode}")
+
+    def test_restore_dump_in_wal_mode(self):
+        self.set_journal_mode("wal")
+        self.addCleanup(self.set_journal_mode, "delete")
+        CharModel.objects.create(field="kept")
+        connector = SqliteBackupConnector()
+        dump = connector.create_dump()
+        CharModel.objects.all().delete()
+        CharModel.objects.create(field="added after backup")
+
+        connector.restore_dump(dump)
+
+        assert list(CharModel.objects.values_list("field", flat=True)) == ["kept"]
 
 
 class SqliteConnectionHandlingTest(TestCase):

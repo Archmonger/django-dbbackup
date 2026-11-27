@@ -14,7 +14,9 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
-- Nothing (yet)!
+### Fixed
+
+- `SqliteBackupConnector` now restores through the SQLite backup API instead of writing over the database file. In WAL mode, SQLite replayed a leftover `-wal` file over the restored file, so the restore had no effect. A restore can no longer run inside an open transaction.
 
 ## [5.4.2] - 2026-11-24
 

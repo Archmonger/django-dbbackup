@@ -157,8 +157,8 @@ class SqliteBackupConnector(BaseDBConnector):
     Create a dump using the SQLite backup command,
     which is safe to execute when the database is
     in use (unlike simply copying the database file).
-    Restore by copying the backup file over the
-    database file.
+    Restore with the same command in the other direction,
+    so that SQLite's locks and write-ahead log are respected.
     """
 
     extension = "sqlite3"
@@ -192,6 +192,16 @@ class SqliteBackupConnector(BaseDBConnector):
                 os.remove(bkp_path)
 
     def restore_dump(self, dump):
-        path = self.connection.settings_dict["NAME"]
-        with open(path, "wb") as db_file:
-            copyfileobj(dump, db_file)
+        self.connection.ensure_connection()
+        dst_db_connection = self.connection.connection
+
+        bkp_db_file = NamedTemporaryFile(delete=False)
+        bkp_path = bkp_db_file.name
+        with bkp_db_file:
+            copyfileobj(dump, bkp_db_file)
+        try:
+            with contextlib.closing(sqlite3.connect(bkp_path)) as bkp_db_connection:
+                bkp_db_connection.backup(dst_db_connection)
+        finally:  # pragma: no cover - cleanup best effort
+            with contextlib.suppress(Exception):
+                os.remove(bkp_path)
