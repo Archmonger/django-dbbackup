@@ -98,6 +98,8 @@ However, note that only the `SqliteConnector` supports the common `EXCLUDE` sett
 
 The `dbbackup.db.sqlite.SqliteBackupConnector` makes a copy of the SQLite database file using the `.backup` command, which is safe to execute while the database has ongoing/active connections.
 
+Restores also go through the backup API, so SQLite takes the database locks and replays or resets the write-ahead log itself. Because SQLite cannot write into a connection that has an open transaction, a restore raises `RestoreError` when it runs inside `transaction.atomic()` or when the database is configured with `ATOMIC_REQUESTS`. Run `dbrestore` outside of a transaction.
+
 This is the default connector for SQLite databases.
 
 #### SqliteConnector

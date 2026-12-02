@@ -1,9 +1,10 @@
 from io import BytesIO
 from unittest.mock import mock_open, patch
 
-from django.db import connection
+from django.db import connection, transaction
 from django.test import TestCase, TransactionTestCase
 
+from dbbackup.db.exceptions import RestoreError
 from dbbackup.db.sqlite import SqliteBackupConnector, SqliteConnector, SqliteCPConnector
 from tests.testapp.models import CharModel, TextModel
 
@@ -261,6 +262,32 @@ class SqliteBackupConnectorTest(TransactionTestCase):
         connector.restore_dump(dump)
 
         assert list(CharModel.objects.values_list("field", flat=True)) == ["kept"]
+
+    def test_restore_dump_in_atomic_block_raises(self):
+        connector = SqliteBackupConnector()
+        dump = connector.create_dump()
+
+        with self.assertRaises(RestoreError), transaction.atomic():
+            connector.restore_dump(dump)
+
+    def test_restore_dump_with_invalid_dump_raises(self):
+        connector = SqliteBackupConnector()
+
+        with self.assertRaises(RestoreError):
+            connector.restore_dump(BytesIO(b"not a database"))
+
+    def test_restore_dump_with_open_write_transaction_raises(self):
+        connector = SqliteBackupConnector()
+        dump = connector.create_dump()
+
+        with connection.cursor() as cursor:
+            cursor.execute("BEGIN IMMEDIATE")
+        try:
+            with self.assertRaises(RestoreError):
+                connector.restore_dump(dump)
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute("ROLLBACK")
 
 
 class SqliteConnectionHandlingTest(TestCase):

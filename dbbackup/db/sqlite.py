@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile, SpooledTemporaryFile
 from django.db import IntegrityError, OperationalError
 
 from dbbackup.db.base import BaseDBConnector
+from dbbackup.db.exceptions import RestoreError
 
 DUMP_TABLES = """
 SELECT "name", "type", "sql"
@@ -180,28 +181,48 @@ class SqliteBackupConnector(BaseDBConnector):
         bkp_path = bkp_db_file.name
         bkp_db_file.close()  # Close so sqlite can open it on Windows.
         try:
-            with sqlite3.connect(bkp_path) as bkp_db_connection:
+            # closing() guarantees the connection is released, which also
+            # makes the temporary file removable on Windows.
+            with contextlib.closing(sqlite3.connect(bkp_path)) as bkp_db_connection:
                 src_db_connection.backup(bkp_db_connection)
             with open(bkp_path, "rb") as reopened:
                 spooled = SpooledTemporaryFile()
                 copyfileobj(reopened, spooled)
             spooled.seek(0)
             return spooled
-        finally:  # pragma: no cover - cleanup best effort
-            with contextlib.suppress(Exception):
+        finally:
+            with contextlib.suppress(OSError):
                 os.remove(bkp_path)
 
     def restore_dump(self, dump):
+        # SQLite refuses to write into a connection that is in a transaction
+        # ("destination database is in use") and Django cannot reconnect a
+        # connection that was closed inside an atomic block. Fail early with
+        # an actionable message instead of leaking a backend-specific error.
+        if self.connection.in_atomic_block or self.connection.closed_in_transaction:
+            msg = (
+                "SQLite restores cannot run inside an open transaction, or on a connection that was "
+                "closed inside one. Run the restore outside of transaction.atomic() and disable "
+                "ATOMIC_REQUESTS for this database if it is enabled."
+            )
+            raise RestoreError(msg)
+
         self.connection.ensure_connection()
         dst_db_connection = self.connection.connection
 
         bkp_db_file = NamedTemporaryFile(delete=False)
         bkp_path = bkp_db_file.name
-        with bkp_db_file:
-            copyfileobj(dump, bkp_db_file)
         try:
+            with bkp_db_file:
+                copyfileobj(dump, bkp_db_file)
             with contextlib.closing(sqlite3.connect(bkp_path)) as bkp_db_connection:
-                bkp_db_connection.backup(dst_db_connection)
-        finally:  # pragma: no cover - cleanup best effort
-            with contextlib.suppress(Exception):
+                try:
+                    bkp_db_connection.backup(dst_db_connection)
+                except sqlite3.Error as err:
+                    msg = f"SQLite could not restore the backup: {err}"
+                    if isinstance(err, sqlite3.OperationalError):
+                        msg += ". Another connection may be holding a write lock on the database."
+                    raise RestoreError(msg) from err
+        finally:
+            with contextlib.suppress(OSError):
                 os.remove(bkp_path)

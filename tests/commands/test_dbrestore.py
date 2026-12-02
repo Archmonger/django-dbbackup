@@ -17,6 +17,7 @@ from django.test import TestCase, TransactionTestCase, override_settings
 
 from dbbackup import utils
 from dbbackup.db.base import get_connector
+from dbbackup.db.exceptions import RestoreError
 from dbbackup.db.mongodb import MongoDumpConnector
 from dbbackup.db.postgresql import PgDumpConnector
 from dbbackup.management.commands.dbbackup import Command as DbbackupCommand
@@ -104,6 +105,15 @@ class DbrestoreCommandRestoreBackupTest(TransactionTestCase):
         self.command.filename = None
         with pytest.raises(CommandError):
             self.command._restore_backup()
+
+    @patch(
+        "dbbackup.db.sqlite.SqliteBackupConnector.restore_dump",
+        side_effect=RestoreError("restore failed"),
+    )
+    def test_restore_error_is_reported_as_command_error(self, mock_restore_dump, *args):
+        HANDLED_FILES["written_files"].append((utils.filename_generate("default"), File(get_dump())))
+        with pytest.raises(CommandError):
+            self.command.handle(verbosity=0)
 
     def test_uncompress(self, *args):
         self.command.path = None
