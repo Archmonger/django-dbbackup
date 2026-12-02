@@ -15,6 +15,7 @@ from django.db import connection
 
 from dbbackup import utils
 from dbbackup.db.base import get_connector
+from dbbackup.db.exceptions import RestoreError
 from dbbackup.management.commands._base import BaseDbBackupCommand, make_option
 from dbbackup.signals import post_restore, pre_restore
 from dbbackup.storage import StorageError, get_storage
@@ -88,7 +89,7 @@ class Command(BaseDbBackupCommand):
             self.pg_options = options.get("pg_options", "")
             self.schemas = options.get("schema")
             self._restore_backup()
-        except StorageError as err:
+        except (RestoreError, StorageError) as err:
             raise CommandError(err) from err
 
     def _get_database(self, database_name: str | None):

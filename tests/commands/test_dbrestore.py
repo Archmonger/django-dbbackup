@@ -13,10 +13,11 @@ import pytest
 from django.conf import settings
 from django.core.files import File
 from django.core.management.base import CommandError
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 
 from dbbackup import utils
 from dbbackup.db.base import get_connector
+from dbbackup.db.exceptions import RestoreError
 from dbbackup.db.mongodb import MongoDumpConnector
 from dbbackup.db.postgresql import PgDumpConnector
 from dbbackup.management.commands.dbbackup import Command as DbbackupCommand
@@ -40,7 +41,7 @@ GPG_AVAILABLE = shutil.which("gpg") is not None
 
 
 @patch("dbbackup.management.commands._base.input", return_value="y")
-class DbrestoreCommandWithLocationTest(TestCase):
+class DbrestoreCommandWithLocationTest(TransactionTestCase):
     def setUp(self):
         self.dbbackup_command = DbbackupCommand()
         self.dbbackup_command.stdout = DEV_NULL
@@ -69,7 +70,7 @@ class DbrestoreCommandWithLocationTest(TestCase):
 
 
 @patch("dbbackup.management.commands._base.input", return_value="y")
-class DbrestoreCommandRestoreBackupTest(TestCase):
+class DbrestoreCommandRestoreBackupTest(TransactionTestCase):
     def setUp(self):
         self.command = DbrestoreCommand()
         self.command.stdout = DEV_NULL
@@ -104,6 +105,15 @@ class DbrestoreCommandRestoreBackupTest(TestCase):
         self.command.filename = None
         with pytest.raises(CommandError):
             self.command._restore_backup()
+
+    @patch(
+        "dbbackup.db.sqlite.SqliteBackupConnector.restore_dump",
+        side_effect=RestoreError("restore failed"),
+    )
+    def test_restore_error_is_reported_as_command_error(self, mock_restore_dump, *args):
+        HANDLED_FILES["written_files"].append((utils.filename_generate("default"), File(get_dump())))
+        with pytest.raises(CommandError):
+            self.command.handle(verbosity=0)
 
     def test_uncompress(self, *args):
         self.command.path = None
