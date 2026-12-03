@@ -78,6 +78,17 @@ class SqliteConnectorTest(TestCase):
         restored_obj = restored_objects.first()
         assert restored_obj.field == js_content, "Content should match exactly"
 
+    def test_restore_dump_with_first_line_ending_in_paren(self):
+        content = "Try alert(1);\nworks"
+        obj_id = TextModel.objects.create(field=content).id
+        connector = SqliteConnector()
+        dump = connector.create_dump()
+        TextModel.objects.all().delete()
+
+        connector.restore_dump(dump)
+
+        assert TextModel.objects.get(id=obj_id).field == content
+
     def test_restore_dump_may_warn_for_already_exists(self):
         """Test that restore may produce warnings for already existing objects"""
         import warnings
