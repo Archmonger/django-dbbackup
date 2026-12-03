@@ -14,7 +14,9 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
-- Nothing (yet)!
+### Fixed
+
+- `SqliteConnector` no longer splits a restored `INSERT` whose first line ends in `);` inside a text value (for example a code snippet). Both halves failed and the row was lost with only a warning.
 
 ## [5.4.3] - 2026-12-01
 

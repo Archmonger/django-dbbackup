@@ -111,7 +111,7 @@ class SqliteConnector(BaseDBConnector):
         for line in dump.readlines():
             sql_command = sql_command + line
             line_str = line.decode("UTF-8")
-            if line_str.startswith("INSERT") and not line_str.endswith(");\n"):
+            if line_str.startswith("INSERT") and not self._is_sql_command_complete(sql_command):
                 sql_is_complete = False
                 continue
             if not sql_is_complete:
