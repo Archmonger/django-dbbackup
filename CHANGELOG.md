@@ -16,6 +16,7 @@ Don't forget to remove deprecated code on each major release!
 
 ### Fixed
 
+- `SqliteConnector` no longer splits a restored `INSERT` whose first line ends in `);` inside a text value (for example a code snippet). Both halves failed and the row was lost with only a warning.
 - `SqliteConnector` restores with foreign keys off, so rows of a table that sorts before the table it references (such as `auth_permission` before `django_content_type`) are no longer rejected with only a warning when restoring into a new database. Restores inside an open transaction defer the checks until commit instead of silently dropping those rows, an already-disabled foreign key setting is left untouched, and invalid references left by the dump are reported with a warning after the restore.
 
 ## [5.4.3] - 2026-12-01
