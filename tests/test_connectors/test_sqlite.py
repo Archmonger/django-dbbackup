@@ -233,6 +233,39 @@ class SqliteCPConnectorTest(TestCase):
         connector.restore_dump(dump)
 
 
+class SqliteConnectorForeignKeyTest(TransactionTestCase):
+    def test_restore_dump_with_child_table_dumped_before_parent(self):
+        # Tables are dumped by name: "a_child" comes before "b_parent".
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE "b_parent" ("id" integer PRIMARY KEY)')
+            cursor.execute(
+                'CREATE TABLE "a_child" ("id" integer PRIMARY KEY, "parent_id" integer '
+                'REFERENCES "b_parent" ("id") DEFERRABLE INITIALLY DEFERRED)'
+            )
+            cursor.execute('INSERT INTO "b_parent" VALUES (1)')
+            cursor.execute('INSERT INTO "a_child" VALUES (1, 1)')
+        self.addCleanup(self.drop_tables)
+
+        connector = SqliteConnector()
+        dump = connector.create_dump()
+        with connection.cursor() as cursor:
+            cursor.execute('DELETE FROM "a_child"')
+            cursor.execute('DELETE FROM "b_parent"')
+
+        connector.restore_dump(dump)
+
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT "parent_id" FROM "a_child"')
+            assert cursor.fetchall() == [(1,)]
+            cursor.execute("PRAGMA foreign_keys")
+            assert cursor.fetchone()[0] == 1
+
+    def drop_tables(self):
+        with connection.cursor() as cursor:
+            cursor.execute('DROP TABLE "a_child"')
+            cursor.execute('DROP TABLE "b_parent"')
+
+
 class SqliteBackupConnectorTest(TransactionTestCase):
     def test_create_dump(self):
         connector = SqliteBackupConnector()
