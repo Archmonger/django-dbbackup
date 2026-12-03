@@ -106,6 +106,16 @@ class SqliteConnector(BaseDBConnector):
         if not self.connection.is_usable():
             self.connection.connect()
         cursor = self.connection.cursor()
+        # Tables are dumped by name, so a child table can come before its
+        # parent. Like sqlite3's own .dump, restore with foreign keys off
+        # (Django turns them on for every SQLite connection).
+        cursor.execute("PRAGMA foreign_keys=OFF")
+        try:
+            self._execute_dump(cursor, dump)
+        finally:
+            cursor.execute("PRAGMA foreign_keys=ON")
+
+    def _execute_dump(self, cursor, dump):
         sql_command = b""
         sql_is_complete = True
         for line in dump.readlines():

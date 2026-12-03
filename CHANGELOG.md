@@ -14,7 +14,9 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
-- Nothing (yet)!
+### Fixed
+
+- `SqliteConnector` restores with foreign keys off. Tables are dumped by name, so rows of a table that sorts before the table it references (such as `auth_permission` before `django_content_type`) were rejected with only a warning when restoring into a new database.
 
 ## [5.4.3] - 2026-12-01
 
