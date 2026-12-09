@@ -14,10 +14,6 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
-- Nothing (yet)!
-
-## [5.4.3] - 2026-12-01
-
 ### Fixed
 
 - `SqliteBackupConnector` now restores through the SQLite backup API instead of writing over the database file. In WAL mode, SQLite replayed a leftover `-wal` file over the restored file, so the restore had no effect. Restores inside an open transaction now raise `RestoreError`, which `dbrestore` reports as a `CommandError`, instead of failing with a backend-specific error.
@@ -418,8 +414,7 @@ Don't forget to remove deprecated code on each major release!
 
 - Miscellaneous maintenance and minor bug fixes.
 
-[Unreleased]: https://github.com/Archmonger/django-dbbackup/compare/5.4.3...HEAD
-[5.4.3]: https://github.com/Archmonger/django-dbbackup/compare/5.4.2...5.4.3
+[Unreleased]: https://github.com/Archmonger/django-dbbackup/compare/5.4.2...HEAD
 [5.4.2]: https://github.com/Archmonger/django-dbbackup/compare/5.4.1...5.4.2
 [5.4.1]: https://github.com/Archmonger/django-dbbackup/compare/5.4.0...5.4.1
 [5.4.0]: https://github.com/Archmonger/django-dbbackup/compare/5.3.1...5.4.0
