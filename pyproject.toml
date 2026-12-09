@@ -133,6 +133,7 @@ python = "3.11" # `editdistpy` (v0.1.6) is a dependency of `mkdocs-spellcheck[al
 template = "docs"
 detached = true
 dependencies = [
+  "django>=5.0", # Required by the docs hook that captures command --help output.
   "mkdocs",
   "mkdocs-git-revision-date-localized-plugin",
   "mkdocs-material",
