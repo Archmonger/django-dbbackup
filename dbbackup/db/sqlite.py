@@ -106,6 +106,34 @@ class SqliteConnector(BaseDBConnector):
         if not self.connection.is_usable():
             self.connection.connect()
         cursor = self.connection.cursor()
+        cursor.execute("PRAGMA foreign_keys")
+        foreign_keys_enabled = bool(cursor.fetchone()[0])
+
+        # Tables are dumped by name, so a child table can come before its
+        # parent. Like sqlite3's own .dump, restore with foreign keys off.
+        # SQLite ignores that pragma inside a transaction, so defer the
+        # checks until commit instead.
+        disabled = False
+        if foreign_keys_enabled:
+            disabled = self.connection.disable_constraint_checking()
+            if not disabled:
+                cursor.execute("PRAGMA defer_foreign_keys=ON")
+        try:
+            self._execute_dump(cursor, dump)
+        finally:
+            if disabled:
+                self.connection.enable_constraint_checking()
+
+        if foreign_keys_enabled:
+            try:
+                self.connection.check_constraints()
+            except IntegrityError as err:
+                warnings.warn(
+                    "Restore completed with invalid foreign key references. "
+                    f"Rows may reference tables excluded from the backup: {err}"
+                )
+
+    def _execute_dump(self, cursor, dump):
         sql_command = b""
         sql_is_complete = True
         for line in dump.readlines():

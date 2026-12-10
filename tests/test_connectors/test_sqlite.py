@@ -1,7 +1,8 @@
+import warnings
 from io import BytesIO
 from unittest.mock import mock_open, patch
 
-from django.db import connection, transaction
+from django.db import IntegrityError, connection, transaction
 from django.test import TestCase, TransactionTestCase
 
 from dbbackup.db.exceptions import RestoreError
@@ -233,6 +234,102 @@ class SqliteCPConnectorTest(TestCase):
         connector.restore_dump(dump)
 
 
+class SqliteConnectorForeignKeyTest(TransactionTestCase):
+    # TransactionTestCase runs outside an atomic block, so these tests cover
+    # the autocommit path where foreign keys are actually disabled.
+    def setUp(self):
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE "b_parent" ("id" integer PRIMARY KEY)')
+            cursor.execute(
+                'CREATE TABLE "a_child" ("id" integer PRIMARY KEY, "parent_id" integer REFERENCES "b_parent" ("id"))'
+            )
+        self.addCleanup(self.drop_tables)
+
+    def populate_and_dump(self):
+        with connection.cursor() as cursor:
+            cursor.execute('INSERT INTO "b_parent" VALUES (1)')
+            cursor.execute('INSERT INTO "a_child" VALUES (1, 1)')
+        connector = SqliteConnector()
+        dump = connector.create_dump()
+        with connection.cursor() as cursor:
+            cursor.execute('DELETE FROM "a_child"')
+            cursor.execute('DELETE FROM "b_parent"')
+        return connector, dump
+
+    def test_restore_dump_with_child_table_dumped_before_parent(self):
+        # Tables are dumped by name: "a_child" comes before "b_parent".
+        connector, dump = self.populate_and_dump()
+        connector.restore_dump(dump)
+
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT "id" FROM "b_parent"')
+            assert cursor.fetchall() == [(1,)]
+            cursor.execute('SELECT "parent_id" FROM "a_child"')
+            assert cursor.fetchall() == [(1,)]
+            cursor.execute("PRAGMA foreign_keys")
+            assert cursor.fetchone()[0] == 1
+
+    def test_restore_dump_inside_transaction_defers_foreign_keys(self):
+        connector, dump = self.populate_and_dump()
+
+        with transaction.atomic():
+            connector.restore_dump(dump)
+
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT "id" FROM "b_parent"')
+            assert cursor.fetchall() == [(1,)]
+            cursor.execute('SELECT "parent_id" FROM "a_child"')
+            assert cursor.fetchall() == [(1,)]
+
+    def test_restore_dump_inside_transaction_rejects_orphans_at_commit(self):
+        connector, dump = self.populate_and_dump()
+        lines = [line for line in dump.read().splitlines(keepends=True) if b'INTO "b_parent"' not in line]
+
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            with self.assertRaises(IntegrityError), transaction.atomic():
+                connector.restore_dump(BytesIO(b"".join(lines)))
+
+    def test_restore_dump_warns_about_invalid_foreign_keys(self):
+        connector, dump = self.populate_and_dump()
+        # Remove the parent row so the child references a missing parent.
+        lines = [line for line in dump.read().splitlines(keepends=True) if b'INTO "b_parent"' not in line]
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            connector.restore_dump(BytesIO(b"".join(lines)))
+
+        assert any("foreign key" in str(warning.message).lower() for warning in caught)
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT COUNT(*) FROM "b_parent"')
+            assert cursor.fetchone()[0] == 0
+            cursor.execute('SELECT "parent_id" FROM "a_child"')
+            assert cursor.fetchall() == [(1,)]
+
+    def test_restore_dump_preserves_disabled_foreign_keys(self):
+        connector, dump = self.populate_and_dump()
+        with connection.cursor() as cursor:
+            cursor.execute("PRAGMA foreign_keys=OFF")
+        self.addCleanup(self.enable_foreign_keys)
+
+        connector.restore_dump(dump)
+
+        with connection.cursor() as cursor:
+            cursor.execute("PRAGMA foreign_keys")
+            assert cursor.fetchone()[0] == 0
+            cursor.execute('SELECT "parent_id" FROM "a_child"')
+            assert cursor.fetchall() == [(1,)]
+
+    def enable_foreign_keys(self):
+        with connection.cursor() as cursor:
+            cursor.execute("PRAGMA foreign_keys=ON")
+
+    def drop_tables(self):
+        with connection.cursor() as cursor:
+            cursor.execute('DROP TABLE "a_child"')
+            cursor.execute('DROP TABLE "b_parent"')
+
+
 class SqliteBackupConnectorTest(TransactionTestCase):
     def test_create_dump(self):
         connector = SqliteBackupConnector()
@@ -296,17 +393,19 @@ class SqliteConnectionHandlingTest(TestCase):
     def test_sqlite_connector_restore_dump_with_unusable_connection(self):
         """Test restore_dump when connection is not usable"""
         from io import BytesIO
-        from unittest.mock import Mock
+        from unittest.mock import MagicMock
 
         from dbbackup.db.sqlite import SqliteConnector
 
         connector = SqliteConnector()
 
         # Mock the connection to be unusable
-        mock_connection = Mock()
+        mock_connection = MagicMock()
         mock_connection.is_usable.return_value = False
-        mock_cursor = Mock()
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.return_value = (1,)
         mock_connection.cursor.return_value = mock_cursor
+        mock_connection.disable_constraint_checking.return_value = True
         connector.connection = mock_connection
 
         # Create a simple dump
