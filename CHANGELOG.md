@@ -14,6 +14,10 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
+- Nothing (yet)!
+
+## [5.4.4] - 2026-12-09
+
 ### Fixed
 
 - `SqliteConnector` now groups multi-line statements during restore with SQLite's own `complete_statement()` parser. An `INSERT` whose first line ends in `);` inside a text value (for example a code snippet) is no longer split and lost, dumps with CRLF line endings or an apostrophe in a double-quoted identifier restore correctly, and large restores no longer pay for a Python-level quote scan.
@@ -421,7 +425,8 @@ Don't forget to remove deprecated code on each major release!
 
 - Miscellaneous maintenance and minor bug fixes.
 
-[Unreleased]: https://github.com/Archmonger/django-dbbackup/compare/5.4.3...HEAD
+[Unreleased]: https://github.com/Archmonger/django-dbbackup/compare/5.4.4...HEAD
+[5.4.4]: https://github.com/Archmonger/django-dbbackup/compare/5.4.3...5.4.4
 [5.4.3]: https://github.com/Archmonger/django-dbbackup/compare/5.4.2...5.4.3
 [5.4.2]: https://github.com/Archmonger/django-dbbackup/compare/5.4.1...5.4.2
 [5.4.1]: https://github.com/Archmonger/django-dbbackup/compare/5.4.0...5.4.1
