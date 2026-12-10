@@ -6,7 +6,9 @@ database and media backups. Without extra arguments `dbbackup` and
 `STORAGES['dbbackup']` backend; `dbrestore` / `mediarestore` download and
 restore the most recent matching backup.
 
-Use `python manage.py <command> --help` for full option details.
+The full `--help` output for each command is captured automatically when these
+docs are built, so the option reference below always matches the installed
+version.
 
 ---
 
@@ -21,11 +23,9 @@ Backup size: 3.3 KiB
 Writing file to tmp-zuluvm-2016-07-29-100954.dump
 ```
 
-For parameters and more information, run:
+### Options
 
-```bash
-python manage.py dbbackup --help
-```
+{{ command_help("dbbackup") }}
 
 ## dbrestore
 
@@ -39,11 +39,9 @@ Restoring: tmp-zuluvm-2016-07-29-100954.dump
 Restore tempfile created: 3.3 KiB
 ```
 
-For parameters and more information, run:
+### Options
 
-```bash
-python manage.py dbrestore --help
-```
+{{ command_help("dbrestore") }}
 
 ## mediabackup
 
@@ -56,11 +54,9 @@ Backup size: 10.0 KiB
 Writing file to zuluvm-2016-07-04-081612.tar
 ```
 
-For parameters and more information, run:
+### Options
 
-```bash
-python manage.py mediabackup --help
-```
+{{ command_help("mediabackup") }}
 
 ## mediarestore
 
@@ -77,18 +73,14 @@ Are you sure you want to continue? [Y/n]
 2 file(s) restored
 ```
 
-For parameters and more information, run:
+### Options
 
-```bash
-python manage.py mediarestore --help
-```
+{{ command_help("mediarestore") }}
 
 ## listbackups
 
 This command lists backups filtered by type (`'media'` or `'db'`), compression, or encryption.
 
-For parameters and more information, run:
+### Options
 
-```bash
-python manage.py listbackups --help
-```
+{{ command_help("listbackups") }}
