@@ -79,6 +79,57 @@ class SqliteConnectorTest(TestCase):
         restored_obj = restored_objects.first()
         assert restored_obj.field == js_content, "Content should match exactly"
 
+    def test_restore_dump_with_first_line_ending_in_paren(self):
+        content = "Try alert(1);\nworks"
+        obj_id = TextModel.objects.create(field=content).id
+        connector = SqliteConnector()
+        dump = connector.create_dump()
+        TextModel.objects.all().delete()
+
+        connector.restore_dump(dump)
+
+        assert TextModel.objects.get(id=obj_id).field == content
+
+    def test_restore_dump_with_escaped_quote_before_line_end(self):
+        content = "it's alert(1);"
+        obj_id = TextModel.objects.create(field=content).id
+        connector = SqliteConnector()
+        dump = connector.create_dump()
+        TextModel.objects.all().delete()
+
+        connector.restore_dump(dump)
+
+        assert TextModel.objects.get(id=obj_id).field == content
+
+    def test_restore_dump_with_apostrophe_in_table_identifier(self):
+        # The connector cannot dump such a table itself, but restore_dump
+        # accepts dumps produced by other tools (for example sqlite3 .dump).
+        with connection.cursor() as cursor:
+            cursor.execute("""CREATE TABLE IF NOT EXISTS "weird'name" (id INTEGER PRIMARY KEY, v TEXT)""")
+
+        dump = BytesIO(
+            b'CREATE TABLE IF NOT EXISTS "weird\'name" (id INTEGER PRIMARY KEY, v TEXT);\n'
+            b"INSERT OR REPLACE INTO \"weird'name\" VALUES(1, 'hello');\n"
+        )
+
+        SqliteConnector().restore_dump(dump)
+
+        with connection.cursor() as cursor:
+            cursor.execute("""SELECT v FROM "weird'name" WHERE id = 1""")
+            assert cursor.fetchone() == ("hello",)
+
+    def test_restore_dump_with_crlf_line_endings(self):
+        dump = BytesIO(
+            b"CREATE TABLE IF NOT EXISTS crlf_table (id INTEGER PRIMARY KEY, v TEXT);\r\n"
+            b"INSERT OR REPLACE INTO crlf_table VALUES(1, 'x');\r\n"
+        )
+
+        SqliteConnector().restore_dump(dump)
+
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT v FROM crlf_table WHERE id = 1")
+            assert cursor.fetchone() == ("x",)
+
     def test_restore_dump_may_warn_for_already_exists(self):
         """Test that restore may produce warnings for already existing objects"""
         import warnings
