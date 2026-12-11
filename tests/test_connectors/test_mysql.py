@@ -33,6 +33,13 @@ class MysqlDumpConnectorTest(TestCase):
         connector.create_dump()
         assert " --host=foo" in mock_dump_cmd.call_args[0][0]
 
+    def test_create_dump_host_with_space(self, mock_dump_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["HOST"] = "foo bar"
+        connector.create_dump()
+        args = split(mock_dump_cmd.call_args.args[0])
+        assert "--host=foo bar" in args
+
     def test_create_dump_unix_socket(self, mock_dump_cmd):
         connector = MysqlDumpConnector()
         connector.settings["HOST"] = "/var/run/mysql custom/mysql.sock"
@@ -143,13 +150,17 @@ class MysqlDumpConnectorTest(TestCase):
         connector.restore_dump(dump)
         assert " --host=foo" in mock_restore_cmd.call_args[0][0]
 
-    def test_restore_dump_unix_socket(self, mock_dump_cmd):
+    @patch(
+        "dbbackup.db.mysql.MysqlDumpConnector.run_command",
+        return_value=(BytesIO(), BytesIO()),
+    )
+    def test_restore_dump_unix_socket(self, mock_dump_cmd, mock_restore_cmd):
         connector = MysqlDumpConnector()
         connector.settings["HOST"] = "/var/run/mysql custom/mysql.sock"
         connector.settings["PORT"] = 3306
         connector.restore_dump(BytesIO())
 
-        args = split(mock_dump_cmd.call_args.args[0])
+        args = split(mock_restore_cmd.call_args.args[0])
         assert "--socket=/var/run/mysql custom/mysql.sock" in args
         assert not any(arg.startswith(("--host=", "--port=")) for arg in args)
 

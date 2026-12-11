@@ -17,7 +17,7 @@ class MysqlDumpConnector(BaseCommandDBConnector):
         if host and host.startswith("/"):
             return f" --socket={shlex.quote(host)}"
 
-        options = f" --host={host}" if host else ""
+        options = f" --host={shlex.quote(host)}" if host else ""
         if port := self.settings.get("PORT"):
             options += f" --port={port}"
         return options
