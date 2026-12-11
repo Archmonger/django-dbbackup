@@ -127,6 +127,8 @@ names from the target database.
 
 The `dbbackup.db.mysql.MysqlDumpConnector` creates a SQL dump with `mysqldump` and restores it by piping the dump into `mysql`.
 
+To connect via a Unix socket, set the Django database's `HOST` to the absolute socket path (for example, `/run/mysqld/mysqld.sock`). Both commands use that socket instead of a TCP host and port.
+
 This is the default connector for MySQL databases.
 
 ### PostgreSQL
