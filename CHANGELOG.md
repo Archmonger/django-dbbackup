@@ -14,6 +14,10 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
+- Nothing (yet)!
+
+## [5.4.5] - 2026-12-11
+
 ### Fixed
 
 - MySQL backups and restores now use the Unix socket when Django's database `HOST` is an absolute socket path, instead of treating the path as a network host.
@@ -427,7 +431,8 @@ Don't forget to remove deprecated code on each major release!
 
 - Miscellaneous maintenance and minor bug fixes.
 
-[Unreleased]: https://github.com/Archmonger/django-dbbackup/compare/5.4.4...HEAD
+[Unreleased]: https://github.com/Archmonger/django-dbbackup/compare/5.4.5...HEAD
+[5.4.5]: https://github.com/Archmonger/django-dbbackup/compare/5.4.4...5.4.5
 [5.4.4]: https://github.com/Archmonger/django-dbbackup/compare/5.4.3...5.4.4
 [5.4.3]: https://github.com/Archmonger/django-dbbackup/compare/5.4.2...5.4.3
 [5.4.2]: https://github.com/Archmonger/django-dbbackup/compare/5.4.1...5.4.2
