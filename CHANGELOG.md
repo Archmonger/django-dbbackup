@@ -14,7 +14,9 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
-- Nothing (yet)!
+### Fixed
+
+- MySQL backups and restores now use the Unix socket when Django's database `HOST` is an absolute socket path, instead of treating the path as a network host.
 
 ## [5.4.4] - 2026-12-09
 

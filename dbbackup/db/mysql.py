@@ -12,12 +12,19 @@ class MysqlDumpConnector(BaseCommandDBConnector):
     dump_cmd = "mysqldump"
     restore_cmd = "mysql"
 
+    def _connection_target(self):
+        host = self.settings.get("HOST")
+        if host and host.startswith("/"):
+            return f" --socket={shlex.quote(host)}"
+
+        options = f" --host={host}" if host else ""
+        if port := self.settings.get("PORT"):
+            options += f" --port={port}"
+        return options
+
     def _create_dump(self):
         cmd = f"{self.dump_cmd} {self.settings['NAME']} --quick"
-        if self.settings.get("HOST"):
-            cmd += f" --host={self.settings['HOST']}"
-        if self.settings.get("PORT"):
-            cmd += f" --port={self.settings['PORT']}"
+        cmd += self._connection_target()
         if self.settings.get("USER"):
             cmd += f" --user={self.settings['USER']}"
         if self.settings.get("PASSWORD"):
@@ -31,10 +38,7 @@ class MysqlDumpConnector(BaseCommandDBConnector):
 
     def _restore_dump(self, dump):
         cmd = f"{self.restore_cmd} {self.settings['NAME']}"
-        if self.settings.get("HOST"):
-            cmd += f" --host={self.settings['HOST']}"
-        if self.settings.get("PORT"):
-            cmd += f" --port={self.settings['PORT']}"
+        cmd += self._connection_target()
         if self.settings.get("USER"):
             cmd += f" --user={self.settings['USER']}"
         if self.settings.get("PASSWORD"):

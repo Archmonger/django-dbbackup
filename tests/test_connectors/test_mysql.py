@@ -1,4 +1,5 @@
 from io import BytesIO
+from shlex import split
 from unittest.mock import patch
 
 from django.test import TestCase
@@ -31,6 +32,16 @@ class MysqlDumpConnectorTest(TestCase):
         connector.settings["HOST"] = "foo"
         connector.create_dump()
         assert " --host=foo" in mock_dump_cmd.call_args[0][0]
+
+    def test_create_dump_unix_socket(self, mock_dump_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["HOST"] = "/var/run/mysql custom/mysql.sock"
+        connector.settings["PORT"] = 3306
+        connector.create_dump()
+
+        args = split(mock_dump_cmd.call_args.args[0])
+        assert "--socket=/var/run/mysql custom/mysql.sock" in args
+        assert not any(arg.startswith(("--host=", "--port=")) for arg in args)
 
     def test_create_dump_port(self, mock_dump_cmd):
         connector = MysqlDumpConnector()
@@ -131,6 +142,16 @@ class MysqlDumpConnectorTest(TestCase):
         connector.settings["HOST"] = "foo"
         connector.restore_dump(dump)
         assert " --host=foo" in mock_restore_cmd.call_args[0][0]
+
+    def test_restore_dump_unix_socket(self, mock_dump_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["HOST"] = "/var/run/mysql custom/mysql.sock"
+        connector.settings["PORT"] = 3306
+        connector.restore_dump(BytesIO())
+
+        args = split(mock_dump_cmd.call_args.args[0])
+        assert "--socket=/var/run/mysql custom/mysql.sock" in args
+        assert not any(arg.startswith(("--host=", "--port=")) for arg in args)
 
     @patch(
         "dbbackup.db.mysql.MysqlDumpConnector.run_command",
