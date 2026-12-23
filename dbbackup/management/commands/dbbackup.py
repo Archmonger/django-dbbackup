@@ -17,6 +17,7 @@ from dbbackup.storage import StorageError, get_storage
 class Command(BaseDbBackupCommand):
     help = "Backup a database, encrypt and/or compress."
     content_type = "db"
+    dump_suffix = None
 
     option_list = (
         *BaseDbBackupCommand.option_list,
@@ -44,6 +45,11 @@ class Command(BaseDbBackupCommand):
             default=[],
             help="Specify schema(s) to backup. Can be used multiple times.",
         ),
+        make_option(
+            "--dump-suffix",
+            default=None,
+            help="Additional suffix arguments passed to the database dump command.",
+        ),
     )
 
     @utils.email_uncaught_exception
@@ -63,6 +69,7 @@ class Command(BaseDbBackupCommand):
         self.exclude_tables = options.get("exclude_tables")
         self.storage = get_storage()
         self.schemas = options.get("schema")
+        self.dump_suffix = options.get("dump_suffix")
 
         self.database = options.get("database") or ""
 
@@ -135,6 +142,8 @@ class Command(BaseDbBackupCommand):
 
         if self.schemas:
             self.connector.schemas = self.schemas
+        if self.dump_suffix is not None:
+            self.connector.dump_suffix = self.dump_suffix
 
         outputfile = self.connector.create_dump()
 

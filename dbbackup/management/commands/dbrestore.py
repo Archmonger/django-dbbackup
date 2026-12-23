@@ -26,6 +26,7 @@ class Command(BaseDbBackupCommand):
     content_type = "db"
     no_drop = False
     pg_options = ""
+    restore_suffix = None
     input_database_name = None
     database_name = None
     database = None
@@ -65,6 +66,11 @@ class Command(BaseDbBackupCommand):
             default="",
             help="Additional pg_restore options, e.g. '--if-exists --no-owner'. Use quotes.",
         ),
+        make_option(
+            "--restore-suffix",
+            default=None,
+            help="Additional suffix arguments passed to the database restore command.",
+        ),
     )
 
     def handle(self, *args, **options):
@@ -87,6 +93,7 @@ class Command(BaseDbBackupCommand):
             self.storage = get_storage()
             self.no_drop = options.get("no_drop")
             self.pg_options = options.get("pg_options", "")
+            self.restore_suffix = options.get("restore_suffix")
             self.schemas = options.get("schema")
             self._restore_backup()
         except (RestoreError, StorageError) as err:
@@ -253,6 +260,8 @@ class Command(BaseDbBackupCommand):
             self.connector.drop = False
         if self.pg_options:
             self.connector.pg_options = self.pg_options
+        if self.restore_suffix is not None:
+            self.connector.restore_suffix = self.restore_suffix
         self.connector.restore_dump(input_file)
 
         # Send post_restore signal

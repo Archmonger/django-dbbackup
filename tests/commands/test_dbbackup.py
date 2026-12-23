@@ -80,6 +80,11 @@ class DbbackupCommandSaveNewBackupTest(TestCase):
 
         assert result is None
 
+    def test_dump_suffix_passed_to_connector(self):
+        self.command.dump_suffix = "--no-owner"
+        self.command._save_new_backup(TEST_DATABASE)
+        assert self.command.connector.dump_suffix == "--no-owner"
+
     def test_metadata_is_bytes(self):
         """Test that metadata content is passed as bytes to storage."""
         self.command._save_new_backup(TEST_DATABASE)

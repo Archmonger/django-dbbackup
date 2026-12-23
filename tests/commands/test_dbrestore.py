@@ -68,6 +68,16 @@ class DbrestoreCommandWithLocationTest(TransactionTestCase):
 
         self.dbrestore_command.handle(verbosity=1)
 
+    @override_settings(DBBACKUP_STORAGE="tests.utils.LocationPrefixedFakeStorage")
+    def test_restore_suffix_passed_to_connector(self, *args):
+        self.dbbackup_command.handle(verbosity=1)
+        with patch("dbbackup.management.commands.dbrestore.get_connector") as mock_get_conn:
+            connector = Mock()
+            mock_get_conn.return_value = connector
+            self.dbrestore_command.handle(verbosity=1, restore_suffix="--no-privileges")
+            assert connector.restore_suffix == "--no-privileges"
+            connector.restore_dump.assert_called_once()
+
 
 @patch("dbbackup.management.commands._base.input", return_value="y")
 class DbrestoreCommandRestoreBackupTest(TransactionTestCase):
