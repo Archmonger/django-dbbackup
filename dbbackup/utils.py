@@ -493,6 +493,18 @@ def filename_generate(extension, database_name="", servername=None, content_type
     return filename
 
 
+def filename_matches_database(filename: str, database_name: str, servername: str | None = None) -> bool:
+    """
+    Check if a filename was generated from ``FILENAME_TEMPLATE`` for the given database.
+
+    :param filename: Name of a backup file which contains a date
+    :param database_name: Database alias from ``DATABASES``
+    :param servername: Name of the server that created the backup, any server if ``None``
+    """
+    pattern = filename_generate("\0", database_name, servername or "\0", wildcard=filename_to_datestring(filename))
+    return re.fullmatch(".+".join(map(re.escape, pattern.split("\0"))), filename) is not None
+
+
 def _get_function_from_path(func_or_path):
     """
     Load a callable from a dotted path or return the callable itself.

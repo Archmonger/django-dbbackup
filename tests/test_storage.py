@@ -136,6 +136,44 @@ class StorageListBackupsTest(TestCase):
             assert "bardb" not in file
             assert "hamdb" not in file
 
+    def _list_databases(self, *databases, files, **kwargs):
+        HANDLED_FILES["written_files"] = [(f, None) for f in files]
+        with override_settings(DATABASES={key: {} for key in databases}):
+            return [self.storage.list_backups(database=database, **kwargs) for database in databases]
+
+    def test_database_alias_in_other_alias(self):
+        app = ["app-web-1-2015-02-06-042810.dump", "app-other-2015-02-07-042810.dump.gz.gpg"]
+        archive = ["app_archive-web-1-2015-02-06-042811.dump", "app_archive-other-2015-02-07-042811.dump.gz.gpg"]
+        assert self._list_databases("app", "app_archive", files=app + archive) == [app, archive]
+
+    def test_database_alias_in_servername(self):
+        app = ["app-web-app-2015-02-06-042810.dump"]
+        default = ["default-web-app-2015-02-06-042811.dump"]
+        assert self._list_databases("default", "app", files=default + app) == [default, app]
+
+    @patch("dbbackup.settings.HOSTNAME", "web-1")
+    def test_database_alias_with_hyphen(self):
+        app = ["app-web-1-2015-02-06-042810.dump"]
+        app_web = ["app-web-web-1-2015-02-06-042811.dump", "app-web-other-2015-02-06-042811.dump"]
+        assert self._list_databases("app", "app-web", files=app + app_web) == [app, app_web]
+
+    def test_database_custom_template(self):
+        files = ["2015-02-06-042810_web_app.dump", "2015-02-06-042810_web_app_archive.dump"]
+        with patch("dbbackup.settings.FILENAME_TEMPLATE", "{datetime}_{servername}_{databasename}.{extension}"):
+            assert self._list_databases("app", "app_archive", files=files) == [files[:1], files[1:]]
+        # The filenames of a function are not known
+        with patch("dbbackup.settings.FILENAME_TEMPLATE", lambda **_: ""):
+            assert self._list_databases("app", "app_archive", files=files) == [files, files[1:]]
+
+    def test_database_unknown_filename(self):
+        files = ["my-app-copy-2015-02-06-042810.dump"]
+        assert self._list_databases("app", "app_archive", files=files) == [files, []]
+
+    @override_settings(DATABASES={"app": {}, "app_archive": {}})
+    def test_database_part_of_alias(self):
+        HANDLED_FILES["written_files"] = [("app_archive-web-1-2015-02-06-042810.dump", None)]
+        assert self.storage.list_backups(database="arch") == ["app_archive-web-1-2015-02-06-042810.dump"]
+
     def test_servername(self):
         files = self.storage.list_backups(servername="fooserver")
         for file in files:
@@ -232,6 +270,16 @@ class StorageCleanOldBackupsTest(TestCase):
     def test_keep_filter(self):
         self.storage.clean_old_backups(keep_number=1)
         assert HANDLED_FILES["deleted_files"] == ["2015-02-07-042810.bak"]
+
+    @override_settings(DATABASES={"app": {}, "app_archive": {}})
+    def test_clean_keeps_other_database(self):
+        HANDLED_FILES["written_files"] = [
+            (f"{database}-web-1-2015-02-0{day}-042810.dump", None)
+            for database, days in (("app", (6, 7, 8)), ("app_archive", (1, 2)))
+            for day in days
+        ]
+        self.storage.clean_old_backups(database="app", keep_number=2)
+        assert HANDLED_FILES["deleted_files"] == ["app-web-1-2015-02-06-042810.dump"]
 
     def test_clean_includes_metadata(self):
         for f in [

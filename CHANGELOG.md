@@ -14,7 +14,9 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
-- Nothing (yet)!
+### Fixed
+
+- `dbbackup --clean` and `dbrestore --database` no longer use the backups of another database when the database alias is part of its filenames, such as `app` and `app_archive`, or a server name which contains the alias.
 
 ## [5.4.5] - 2026-12-11
 

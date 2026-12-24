@@ -6,6 +6,7 @@ import contextlib
 import logging
 from datetime import datetime, timezone
 
+from django.conf import settings as django_settings
 from django.core.exceptions import ImproperlyConfigured
 
 from dbbackup import settings, utils
@@ -139,6 +140,7 @@ class Storage:
             files = [f for f in files if ".tar" not in f]
         if database:
             files = [f for f in files if database in f]
+            files = [f for f in files if not self._is_from_other_database(f, database, servername)]
         if servername:
             files = [f for f in files if servername in f]
         return files
@@ -285,6 +287,28 @@ class Storage:
             metadata_filename = f"{filename}.metadata"
             if self.storage.exists(metadata_filename):
                 self.delete_file(metadata_filename)
+
+    @staticmethod
+    def _is_from_other_database(filename: str, database: str, servername: str | None = None) -> bool:
+        """
+        Check if a file belongs to another database, although its name contains ``database``.
+        For example, ``app`` is also in the filenames of a database ``app_archive`` or a server ``web-app``.
+        """
+        # ``listbackups --database`` also accepts a part of an alias
+        if database not in django_settings.DATABASES:
+            return False
+        # The filenames of a custom function can't be mapped to a database
+        if callable(settings.FILENAME_TEMPLATE) or "{databasename}" not in settings.FILENAME_TEMPLATE:
+            return False
+        # A filename can fit more than one database, such as "app-web-1-..." for "app" and "app-web". A match with
+        # the known server name is the best one, then the longest alias.
+        for server in (servername or settings.HOSTNAME, None):
+            matches = [
+                alias for alias in django_settings.DATABASES if utils.filename_matches_database(filename, alias, server)
+            ]
+            if matches:
+                return database not in matches or len(max(matches, key=len)) > len(database)
+        return False
 
     @staticmethod
     def _filename_to_date_or_min(filename: str) -> datetime:
