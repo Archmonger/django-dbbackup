@@ -154,6 +154,10 @@ credentials / hosts exclusively for backup / restore operations
 These options are applied whenever a connector is built, both by `dbbackup`
 and by `dbrestore` — including when `dbrestore` restores the connector recorded
 in the backup's metadata file, which only decides which class is used.
+`dbrestore` only accepts a connector path from backup metadata when it is listed
+in `CONNECTOR_MAPPING`, `DBBACKUP_CONNECTOR_MAPPING`, or `DBBACKUP_CONNECTORS`,
+or when it is the default connector; any other path is rejected with
+`CommandError`.
 
 See the [Databases](databases.md) section for details on how to configure
 connectors.
@@ -231,7 +235,7 @@ DBBACKUP_BACKUP_METADATA_SETTER = metadata_set
 
 ### DBBACKUP_RESTORE_METADATA_VALIDATOR
 
-Function or dotted path (string) to a callable that performs additional validation on the backup's metadata during restore operations. This validator runs **after** the built-in validation (e.g. database engine checks).
+Function or dotted path (string) to a callable that performs additional validation on the backup's metadata during restore operations. This validator runs **after** the built-in validation (e.g. database engine and connector checks).
 
 The callable should accept a single argument: the metadata dictionary loaded from the current restore operation's metadata file. If this function returns `True`, the metadata is valid, `False` means the restore operation will be aborted. `None` can be returned to do nothing and allow `dbbackup` to decide. It may raise a `CommandError` with a descriptive message if validation fails.
 
