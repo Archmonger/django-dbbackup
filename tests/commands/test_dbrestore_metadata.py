@@ -30,6 +30,31 @@ class DbrestoreMetadataTest(TestCase):
         # Should not raise
         self.command._check_metadata("backup.dump")
 
+    def test_metadata_untrusted_connector_rejected(self):
+        metadata = {"engine": settings.DATABASES["default"]["ENGINE"], "connector": "os.system"}
+        self.command.storage.read_file.return_value = Mock(read=lambda: json.dumps(metadata))
+
+        with (
+            patch.dict(dbbackup_settings.CONNECTORS, {}, clear=True),
+            patch.dict(dbbackup_settings.CUSTOM_CONNECTOR_MAPPING, {}, clear=True),
+            pytest.raises(CommandError, match="is not allowed"),
+        ):
+            self.command._check_metadata("backup.dump")
+
+    def test_metadata_non_string_connector_rejected(self):
+        for connector in (None, "", ["dbbackup.db.django.DjangoConnector"], 123):
+            with self.subTest(connector=connector):
+                metadata = {"engine": settings.DATABASES["default"]["ENGINE"], "connector": connector}
+                metadata_json = json.dumps(metadata)
+                self.command.storage.read_file.return_value = Mock(read=lambda value=metadata_json: value)
+
+                with (
+                    patch.dict(dbbackup_settings.CONNECTORS, {}, clear=True),
+                    patch.dict(dbbackup_settings.CUSTOM_CONNECTOR_MAPPING, {}, clear=True),
+                    pytest.raises(CommandError, match="is not allowed"),
+                ):
+                    self.command._check_metadata("backup.dump")
+
     def test_metadata_mismatch(self):
         # Setup metadata with different engine
         metadata = {"engine": "django.db.backends.postgresql"}
@@ -177,7 +202,10 @@ class DbrestoreConnectorOverrideTest(TestCase):
         mock_module.Connector = mock_connector_class
 
         # Run restore
-        with patch.dict(dbbackup.settings.CONNECTORS, {}, clear=True):
+        with (
+            patch.dict(dbbackup_settings.CONNECTORS, {}, clear=True),
+            patch.dict(dbbackup_settings.CUSTOM_CONNECTOR_MAPPING, {"test.engine": "my.custom.Connector"}),
+        ):
             self.command._restore_backup()
 
         # Verify import_module was called with "my.custom"
@@ -205,11 +233,46 @@ class DbrestoreConnectorOverrideTest(TestCase):
 
         # clear=True keeps the assertion below exact whatever DBBACKUP_CONNECTORS the
         # environment (e.g. the CONNECTOR env var used by tests/settings.py) provides.
-        with patch.dict(dbbackup.settings.CONNECTORS, {"default": {"RESTORE_SUFFIX": " --skip-ssl"}}, clear=True):
+        with (
+            patch.dict(dbbackup_settings.CONNECTORS, {"default": {"RESTORE_SUFFIX": " --skip-ssl"}}, clear=True),
+            patch.dict(dbbackup_settings.CUSTOM_CONNECTOR_MAPPING, {"test.engine": "my.custom.Connector"}),
+        ):
             self.command._restore_backup()
 
         mock_connector_class.assert_called_with("default", RESTORE_SUFFIX=" --skip-ssl")
         assert self.command.connector == mock_connector_instance
+
+    @patch("dbbackup.db.base.import_module")
+    def test_untrusted_metadata_connector_rejected(self, mock_import_module):
+        metadata = {"engine": settings.DATABASES["default"]["ENGINE"], "connector": "os.system"}
+        self.command.storage.read_file.return_value = Mock(read=lambda: json.dumps(metadata))
+
+        with (
+            patch.dict(dbbackup_settings.CONNECTORS, {}, clear=True),
+            patch.dict(dbbackup_settings.CUSTOM_CONNECTOR_MAPPING, {}, clear=True),
+            pytest.raises(CommandError, match="is not allowed"),
+        ):
+            self.command._restore_backup()
+
+        mock_import_module.assert_not_called()
+
+    @patch("dbbackup.db.base.import_module")
+    @patch("dbbackup.management.commands.dbrestore.utils.unencrypt_file")
+    def test_untrusted_metadata_connector_rejected_before_decryption(self, mock_unencrypt_file, mock_import_module):
+        self.command.decrypt = True
+        self.command.passphrase = "secret"
+        metadata = {"engine": settings.DATABASES["default"]["ENGINE"], "connector": "os.system"}
+        self.command.storage.read_file.return_value = Mock(read=lambda: json.dumps(metadata))
+
+        with (
+            patch.dict(dbbackup_settings.CONNECTORS, {}, clear=True),
+            patch.dict(dbbackup_settings.CUSTOM_CONNECTOR_MAPPING, {}, clear=True),
+            pytest.raises(CommandError, match="is not allowed"),
+        ):
+            self.command._restore_backup()
+
+        mock_unencrypt_file.assert_not_called()
+        mock_import_module.assert_not_called()
 
     def test_connector_from_metadata_gets_connector_settings(self):
         """
@@ -305,7 +368,8 @@ class DbrestoreConnectorOverrideTest(TestCase):
         # First call (metadata connector) fails, second call (configured connector) succeeds.
         mock_get_connector.side_effect = [ImportError("No module named 'my.broken'"), mock_default_connector]
 
-        self.command._restore_backup()
+        with patch.dict(dbbackup_settings.CUSTOM_CONNECTOR_MAPPING, {"test.engine": "my.broken.Connector"}):
+            self.command._restore_backup()
 
         # Verify the metadata connector was attempted first, then the configured one
         mock_get_connector.assert_any_call("default", connector_path="my.broken.Connector")
@@ -327,7 +391,8 @@ class DbrestoreConnectorOverrideTest(TestCase):
         mock_default_connector = Mock()
         mock_get_connector.side_effect = [ImportError("No module named 'my.broken'"), mock_default_connector]
 
-        self.command._restore_backup()
+        with patch.dict(dbbackup_settings.CUSTOM_CONNECTOR_MAPPING, {"test.engine": "my.broken.Connector"}):
+            self.command._restore_backup()
 
         # Verify input was called
         mock_input.assert_called()
@@ -345,7 +410,10 @@ class DbrestoreConnectorOverrideTest(TestCase):
 
         mock_get_connector.side_effect = [ImportError("No module named 'my.broken'")]
 
-        with pytest.raises(SystemExit):
+        with (
+            patch.dict(dbbackup_settings.CUSTOM_CONNECTOR_MAPPING, {"test.engine": "my.broken.Connector"}),
+            pytest.raises(SystemExit),
+        ):
             self.command._restore_backup()
 
         # Verify input was called
