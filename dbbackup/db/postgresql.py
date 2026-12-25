@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shlex
 import tempfile
+from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import Any, ClassVar
 from urllib.parse import quote
@@ -21,44 +23,191 @@ logger = logging.getLogger("dbbackup.command")
 # PostgreSQL rejects that statement, so the identity property has to be removed
 # first. The replacement is a no-op on columns which are not identity columns,
 # which keeps serial-to-serial restores working.
-_DROP_DEFAULT_SUFFIX = b" DROP DEFAULT;"
-_DROP_IDENTITY_SUFFIX = b" DROP IDENTITY IF EXISTS;"
+_LOCAL_IDENTIFIER = rb'(?:"(?:[^"]|"")*"|[A-Za-z_\x80-\xff][A-Za-z0-9_$\x80-\xff]*)'
+_QUALIFIED_IDENTIFIER = rb"(?:" + _LOCAL_IDENTIFIER + rb"\.)?" + _LOCAL_IDENTIFIER
+_IDENTITY_STATEMENT_RE = re.compile(
+    rb"(?P<prefix>ALTER[ \t]+TABLE(?:[ \t]+IF[ \t]+EXISTS)?(?:[ \t]+ONLY)?[ \t]+"
+    + _QUALIFIED_IDENTIFIER
+    + rb"[ \t]+ALTER[ \t]+COLUMN[ \t]+"
+    + _LOCAL_IDENTIFIER
+    + rb"[ \t]+)DROP[ \t]+DEFAULT[ \t]*;",
+    re.IGNORECASE,
+)
+_STOP_STATEMENT_RE = re.compile(
+    rb"^(?:CREATE|COPY|INSERT[ \t]+INTO)(?:[ \t]|$)", re.IGNORECASE
+)
+_DROP_IDENTITY_SUFFIX = b"DROP IDENTITY IF EXISTS;\n"
+
+
+def _is_identifier_byte(value: int) -> bool:
+    return (
+        value == 0x24
+        or 0x30 <= value <= 0x39
+        or 0x41 <= value <= 0x5A
+        or value == 0x5F
+        or 0x61 <= value <= 0x7A
+        or value >= 0x80
+    )
+
+
+def _is_dollar_tag_start(value: int) -> bool:
+    return (
+        0x41 <= value <= 0x5A
+        or value == 0x5F
+        or 0x61 <= value <= 0x7A
+        or value >= 0x80
+    )
+
+
+def _is_dollar_tag_byte(value: int) -> bool:
+    return (
+        0x30 <= value <= 0x39
+        or 0x41 <= value <= 0x5A
+        or value == 0x5F
+        or 0x61 <= value <= 0x7A
+        or value >= 0x80
+    )
+
+
+def _dollar_quote_end(line: bytes, start: int) -> int | None:
+    """Return the end of a PostgreSQL dollar-quote delimiter at *start*, if any."""
+    index = start + 1
+    if index < len(line) and line[index] == 0x24:
+        return index + 1
+    if index >= len(line) or not _is_dollar_tag_start(line[index]):
+        return None
+    index += 1
+    while index < len(line) and _is_dollar_tag_byte(line[index]):
+        index += 1
+    if index < len(line) and line[index] == 0x24:
+        return index + 1
+    return None
+
+
+def _extract_identity_prelude(lines: Iterable[bytes] | bytes) -> bytes:
+    """Build safe DROP IDENTITY statements from the leading clean section."""
+    if isinstance(lines, (bytes, bytearray)):
+        lines = bytes(lines).splitlines(keepends=True)
+
+    prelude = []
+    state = "normal"
+    block_comment_depth = 0
+    dollar_tag = b""
+    single_escape = False
+    statement_start = True
+
+    for line in lines:
+        stripped = line.strip()
+        if state == "normal" and statement_start and stripped:
+            # The clean section precedes the objects it drops. Once the first
+            # object is created (or data is copied), there is nothing left to fix.
+            if _STOP_STATEMENT_RE.match(stripped):
+                break
+            match = _IDENTITY_STATEMENT_RE.fullmatch(stripped)
+            if match:
+                prelude.append(match.group("prefix") + _DROP_IDENTITY_SUFFIX)
+
+        index = 0
+        length = len(line)
+        while index < length:
+            if state == "normal":
+                char = line[index]
+                if char == 0x2D and index + 1 < length and line[index + 1] == 0x2D:
+                    # A line comment ends at the newline; statement_start is
+                    # unchanged by comments.
+                    break
+                if char == 0x2F and index + 1 < length and line[index + 1] == 0x2A:
+                    state = "block_comment"
+                    block_comment_depth = 1
+                    index += 2
+                    continue
+                if char == 0x27:
+                    single_escape = (
+                        index > 0
+                        and line[index - 1] in (0x45, 0x65)
+                        and (index == 1 or not _is_identifier_byte(line[index - 2]))
+                    )
+                    state = "single"
+                    index += 1
+                    continue
+                if char == 0x22:
+                    state = "double"
+                    index += 1
+                    continue
+                if char == 0x24:
+                    if index == 0 or not _is_identifier_byte(line[index - 1]):
+                        dollar_end = _dollar_quote_end(line, index)
+                        if dollar_end is not None:
+                            dollar_tag = line[index:dollar_end]
+                            state = "dollar"
+                            index = dollar_end
+                            continue
+                    statement_start = False
+                    index += 1
+                    continue
+                if char == 0x3B:
+                    statement_start = True
+                    index += 1
+                    continue
+                if char in b" \t\r\n\f\v":
+                    index += 1
+                    continue
+                statement_start = False
+                index += 1
+            elif state == "block_comment":
+                if line.startswith(b"/*", index):
+                    block_comment_depth += 1
+                    index += 2
+                elif line.startswith(b"*/", index):
+                    block_comment_depth -= 1
+                    index += 2
+                    if block_comment_depth == 0:
+                        state = "normal"
+                else:
+                    index += 1
+            elif state == "single":
+                char = line[index]
+                if single_escape and char == 0x5C:
+                    index += 2
+                    continue
+                if char == 0x27:
+                    if index + 1 < length and line[index + 1] == 0x27:
+                        index += 2
+                        continue
+                    state = "normal"
+                    index += 1
+                    continue
+                index += 1
+            elif state == "double":
+                char = line[index]
+                if char == 0x22:
+                    if index + 1 < length and line[index + 1] == 0x22:
+                        index += 2
+                        continue
+                    state = "normal"
+                    index += 1
+                    continue
+                index += 1
+            else:
+                # state == "dollar": find the matching dollar-quote delimiter.
+                if line.startswith(dollar_tag, index):
+                    index += len(dollar_tag)
+                    state = "normal"
+                    dollar_tag = b""
+                else:
+                    index += 1
+
+    return b"".join(prelude)
 
 
 def _identity_prelude_from_sql(sql: bytes) -> bytes:
-    """Build DROP IDENTITY statements for the DROP DEFAULT statements in *sql*."""
-    prelude = []
-    for line in sql.splitlines(keepends=True):
-        stripped = line.strip()
-        if (
-            stripped.startswith(b"ALTER TABLE ")
-            and b" ALTER COLUMN " in stripped
-            and stripped.endswith(_DROP_DEFAULT_SUFFIX)
-        ):
-            prelude.append(
-                stripped[: -len(_DROP_DEFAULT_SUFFIX)] + _DROP_IDENTITY_SUFFIX + b"\n"
-            )
-    return b"".join(prelude)
+    """Build safe DROP IDENTITY statements for clean-section ALTER statements."""
+    return _extract_identity_prelude(sql)
 
 
 def _identity_prelude_from_text_dump(dump) -> bytes:
     """Build DROP IDENTITY statements from the clean section of a text dump."""
-    prelude = []
-    for line in dump:
-        stripped = line.strip()
-        # The clean section precedes the objects it drops. Once the first object
-        # is created (or data is copied) there is nothing left to fix.
-        if stripped.startswith((b"CREATE ", b"COPY ", b"INSERT INTO ")):
-            break
-        if (
-            stripped.startswith(b"ALTER TABLE ")
-            and b" ALTER COLUMN " in stripped
-            and stripped.endswith(_DROP_DEFAULT_SUFFIX)
-        ):
-            prelude.append(
-                stripped[: -len(_DROP_DEFAULT_SUFFIX)] + _DROP_IDENTITY_SUFFIX + b"\n"
-            )
-    return b"".join(prelude)
+    return _extract_identity_prelude(dump)
 
 
 @contextmanager
