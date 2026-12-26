@@ -117,3 +117,27 @@ class MongoDumpConnectorTest(TestCase):
         connector.drop = True
         connector.restore_dump(dump)
         assert " --drop" in mock_restore_cmd.call_args[0][0]
+
+    def test_create_dump_options(self, mock_dump_cmd):
+        connector = MongoDumpConnector()
+        connector.dump_options = "--gzip --oplog"
+        connector.create_dump()
+        assert " --gzip --oplog" in mock_dump_cmd.call_args[0][0]
+
+        connector.dump_options = ["--gzip", "--readPreference=secondary"]
+        connector.create_dump()
+        assert " --gzip --readPreference=secondary" in mock_dump_cmd.call_args[0][0]
+
+    @patch(
+        "dbbackup.db.mongodb.MongoDumpConnector.run_command",
+        return_value=(BytesIO(), BytesIO()),
+    )
+    def test_restore_dump_options(self, mock_dump_cmd, mock_restore_cmd):
+        connector = MongoDumpConnector()
+        connector.restore_options = "--gzip --noIndexRestore"
+        connector.restore_dump(BytesIO())
+        assert " --gzip --noIndexRestore" in mock_restore_cmd.call_args[0][0]
+
+        connector.restore_options = ["--gzip", "--numInsertionWorkersPerCollection=4"]
+        connector.restore_dump(BytesIO())
+        assert " --gzip --numInsertionWorkersPerCollection=4" in mock_restore_cmd.call_args[0][0]

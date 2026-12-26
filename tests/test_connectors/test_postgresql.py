@@ -69,6 +69,22 @@ class PgDumpConnectorTest(TestCase):
         self.connector.create_dump()
         assert "postgresql://hostname:42/dbname" in mock_dump_cmd.call_args[0][0]
 
+    def test_create_dump_options(self, mock_dump_cmd):
+        self.connector.dump_options = "--no-owner --no-privileges"
+        self.connector.create_dump()
+        assert " --no-owner --no-privileges" in mock_dump_cmd.call_args[0][0]
+
+        self.connector.dump_options = ["--inserts", "--column-inserts"]
+        self.connector.create_dump()
+        assert " --inserts --column-inserts" in mock_dump_cmd.call_args[0][0]
+
+    def test_restore_dump_options_placed_before_database_name(self, mock_run_command):
+        self.connector.restore_options = ["--echo-errors", "--quiet"]
+        self.connector.restore_dump(BytesIO(b"SELECT 1;"))
+        cmd = mock_run_command.call_args[0][0]
+        assert cmd.index("--echo-errors") < cmd.rindex(" dbname")
+        assert cmd.index("--quiet") < cmd.rindex(" dbname")
+
     def test_create_dump_user(self, mock_dump_cmd):
         # Without
         self.connector.settings.pop("USER", None)
@@ -303,6 +319,20 @@ class PgDumpBinaryConnectorTest(TestCase):
         self.connector.restore_dump(dump)
         cmd_args = mock_run_command.call_args[0][0]
         assert "--foo" in cmd_args
+
+    def test_dump_options(self, mock_run_command):
+        self.connector.dump_options = ["--no-owner", "--no-privileges"]
+        self.connector.create_dump()
+        cmd_args = mock_run_command.call_args[0][0]
+        assert " --no-owner --no-privileges" in cmd_args
+
+    def test_restore_options(self, mock_run_command):
+        dump = self.connector.create_dump()
+        self.connector.restore_options = ["--no-owner", "--no-privileges"]
+        self.connector.restore_dump(dump)
+        cmd_args = mock_run_command.call_args[0][0]
+        assert "--no-owner --no-privileges" in cmd_args
+        assert cmd_args.index("--no-owner") < cmd_args.index("--dbname=")
 
     def test_restore_prefix(self, mock_run_command):
         dump = self.connector.create_dump()
@@ -1037,6 +1067,54 @@ class IdentityColumnRestoreTest(TestCase):
         connector = self._binary_connector()
         connector._target_has_identity_columns = Mock(return_value=True)
         connector.restore_suffix = "--single-transaction --no-owner"
+        connector.single_transaction = False
+        dump = BytesIO(b"archive")
+
+        connector.restore_dump(dump)
+
+        for call in mock_run_command.call_args_list[:2]:
+            assert "--single-transaction" not in call[0][0]
+            assert "--no-owner" in call[0][0]
+        assert "--single-transaction" in mock_run_command.call_args_list[2][0][0]
+
+    def test_restore_options_identity_helpers(self):
+        connector = self._binary_connector()
+        for options in ("--jobs=2", ["-j", "4"], "--role=app_user", "-f /tmp/out.sql", "--dbname=other"):
+            connector.restore_options = options
+            assert connector._pg_options_allow_sql_generation() is False
+        connector.restore_options = ["--no-owner", "--no-privileges"]
+        assert connector._pg_options_allow_sql_generation() is True
+
+        connector.restore_options = "--data-only"
+        assert connector._pg_options_select_pre_data() is False
+        connector.restore_options = ["--section=post-data"]
+        assert connector._pg_options_select_pre_data() is False
+        connector.restore_options = ["--section=pre-data"]
+        assert connector._pg_options_select_pre_data() is True
+
+        connector.restore_options = ["--single-transaction", "--no-owner"]
+        assert connector._pg_options_single_transaction() is True
+        sql_cmd = connector._build_pg_restore_sql_cmd()
+        assert "--single-transaction" not in sql_cmd
+        assert "--no-owner" in sql_cmd
+
+    @patch("dbbackup.db.postgresql._identity_prelude_file")
+    @patch("dbbackup.db.postgresql.PgDumpBinaryConnector.run_command")
+    def test_restore_binary_dump_honors_restore_options_single_transaction(
+        self, mock_run_command, mock_prelude_file
+    ):
+        mock_run_command.side_effect = [
+            (
+                BytesIO(b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"),
+                BytesIO(),
+            ),
+            (BytesIO(b"CREATE TABLE public.t (id bigint NOT NULL);\n"), BytesIO()),
+            (BytesIO(), BytesIO()),
+        ]
+        mock_prelude_file.return_value.__enter__.return_value = "/tmp/prelude.sql"
+        connector = self._binary_connector()
+        connector._target_has_identity_columns = Mock(return_value=True)
+        connector.restore_options = ["--single-transaction", "--no-owner"]
         connector.single_transaction = False
         dump = BytesIO(b"archive")
 

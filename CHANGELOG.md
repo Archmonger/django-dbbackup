@@ -16,7 +16,12 @@ Don't forget to remove deprecated code on each major release!
 
 ### Added
 
+- Added unified `DUMP_OPTIONS` and `RESTORE_OPTIONS` settings for command-line database connectors (accepting either a string or a list of strings, placed before positional database arguments on MySQL and PostgreSQL `psql`, and integrated with `PgDumpBinaryConnector` identity-column restores), along with `--dump-options` on `dbbackup` and `--restore-options` on `dbrestore`.
 - Added `--dump-suffix` to `dbbackup` and `--restore-suffix` to `dbrestore` to override `DUMP_SUFFIX` and `RESTORE_SUFFIX` per invocation for command-line database connectors.
+
+### Deprecated
+
+- Deprecated the `DUMP_SUFFIX`, `RESTORE_SUFFIX`, and `PG_OPTIONS` connector settings as well as the `--dump-suffix`, `--restore-suffix`, and `--pg-options` CLI options in favor of `DUMP_OPTIONS` / `RESTORE_OPTIONS` and `--dump-options` / `--restore-options`. The deprecated settings and flags continue to work and emit a `DeprecationWarning`.
 
 ### Fixed
 

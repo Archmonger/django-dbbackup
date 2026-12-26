@@ -5,6 +5,7 @@ Base database connectors
 import logging
 import os
 import shlex
+import warnings
 from importlib import import_module
 from subprocess import Popen
 from tempfile import SpooledTemporaryFile
@@ -96,21 +97,52 @@ class BaseDBConnector:
     #: list/dict objects the user put in ``DBBACKUP_CONNECTORS``. They are copied per
     #: instance so mutating one connector can neither leak into another connector nor
     #: into the user's settings.
-    MUTABLE_ATTRIBUTES: ClassVar[tuple[str, ...]] = ("exclude", "schemas", "env", "dump_env", "restore_env")
+    MUTABLE_ATTRIBUTES: ClassVar[tuple[str, ...]] = (
+        "exclude",
+        "schemas",
+        "env",
+        "dump_env",
+        "restore_env",
+        "dump_options",
+        "restore_options",
+    )
+    _DEPRECATED_SETTINGS: ClassVar[dict[str, str]] = {
+        "dump_suffix": "DUMP_OPTIONS",
+        "restore_suffix": "RESTORE_OPTIONS",
+        "pg_options": "RESTORE_OPTIONS",
+    }
 
     def __init__(self, database_name=None, **kwargs):
         from django.db import DEFAULT_DB_ALIAS, connections
 
         self.database_name = database_name or DEFAULT_DB_ALIAS
         self.connection = connections[self.database_name]
+        self._warned_deprecations: set[str] = set()
         for attr, value in kwargs.items():
-            setattr(self, attr.lower(), value)
+            attr_lower = attr.lower()
+            setattr(self, attr_lower, value)
+            if attr_lower in self._DEPRECATED_SETTINGS and value:
+                self._warn_deprecated_setting(attr_lower)
         for attr in self.MUTABLE_ATTRIBUTES:
             value = getattr(self, attr, None)
             if isinstance(value, list):
                 setattr(self, attr, list(value))
             elif isinstance(value, dict):
                 setattr(self, attr, dict(value))
+
+    def _warn_deprecated_setting(self, attr_name: str) -> None:
+        """Emit a one-time DeprecationWarning for a legacy connector setting."""
+        if attr_name in self._warned_deprecations:
+            return
+        replacement = self._DEPRECATED_SETTINGS.get(attr_name)
+        if not replacement:
+            return
+        self._warned_deprecations.add(attr_name)
+        warnings.warn(
+            f"{attr_name.upper()} is deprecated and will be removed in a future release. Use {replacement} instead.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
 
     @property
     def settings(self):
@@ -173,14 +205,48 @@ class BaseCommandDBConnector(BaseDBConnector):
     """
 
     dump_prefix = ""
+    dump_options: ClassVar[str | list[str] | tuple[str, ...] | None] = None
     dump_suffix = ""
     restore_prefix = ""
+    restore_options: ClassVar[str | list[str] | tuple[str, ...] | None] = None
     restore_suffix = ""
 
     use_parent_env = True
     env: ClassVar[dict[str, Any]] = {}
     dump_env: ClassVar[dict[str, Any]] = {}
     restore_env: ClassVar[dict[str, Any]] = {}
+
+    @staticmethod
+    def _normalize_options(options: str | list[str] | tuple[str, ...] | None) -> list[str]:
+        """Normalize an option value (string or sequence of tokens) into CLI tokens."""
+        if not options:
+            return []
+        if isinstance(options, str):
+            return _split_command(options)
+        return [str(option) for option in options if option]
+
+    @staticmethod
+    def _format_options(tokens: list[str]) -> str:
+        """Format CLI option tokens into a command fragment safe for ``_split_command``."""
+        if not tokens:
+            return ""
+        return " ".join(shlex.quote(token) for token in tokens)
+
+    def _get_dump_option_tokens(self) -> list[str]:
+        """Return ``dump_options`` as a list of command-line tokens."""
+        return self._normalize_options(self.dump_options)
+
+    def _get_restore_option_tokens(self) -> list[str]:
+        """Return ``restore_options`` as a list of command-line tokens."""
+        return self._normalize_options(self.restore_options)
+
+    def _format_dump_options(self) -> str:
+        """Format ``dump_options`` for inclusion in a command string."""
+        return self._format_options(self._get_dump_option_tokens())
+
+    def _format_restore_options(self) -> str:
+        """Format ``restore_options`` for inclusion in a command string."""
+        return self._format_options(self._get_restore_option_tokens())
 
     def run_command(self, command, stdin=None, env=None):
         """

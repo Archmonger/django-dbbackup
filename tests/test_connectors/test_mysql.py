@@ -239,3 +239,43 @@ class MysqlDumpConnectorTest(TestCase):
         cmd = mock_restore_cmd.call_args[0][0]
         # Should be properly escaped
         assert " --password='pass'\"'\"'word\"test'" in cmd
+
+    def test_create_dump_options_placed_before_database_name(self, mock_dump_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "mydb"
+
+        connector.dump_options = "--single-transaction --no-tablespaces"
+        connector.create_dump()
+        args = split(mock_dump_cmd.call_args[0][0])
+        assert args[-1] == "mydb"
+        assert "--single-transaction" in args
+        assert "--no-tablespaces" in args
+        assert args.index("--single-transaction") < args.index("mydb")
+
+        connector.dump_options = ["--routines", "--triggers"]
+        connector.create_dump()
+        args = split(mock_dump_cmd.call_args[0][0])
+        assert args[-1] == "mydb"
+        assert args.index("--routines") < args.index("mydb")
+        assert args.index("--triggers") < args.index("mydb")
+
+    @patch(
+        "dbbackup.db.mysql.MysqlDumpConnector.run_command",
+        return_value=(BytesIO(), BytesIO()),
+    )
+    def test_restore_dump_options_placed_before_database_name(self, mock_dump_cmd, mock_restore_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "mydb"
+
+        connector.restore_options = "--skip-ssl --force"
+        connector.restore_dump(BytesIO())
+        args = split(mock_restore_cmd.call_args[0][0])
+        assert args[-1] == "mydb"
+        assert args.index("--skip-ssl") < args.index("mydb")
+        assert args.index("--force") < args.index("mydb")
+
+        connector.restore_options = ["--max_allowed_packet=64M"]
+        connector.restore_dump(BytesIO())
+        args = split(mock_restore_cmd.call_args[0][0])
+        assert args[-1] == "mydb"
+        assert args.index("--max_allowed_packet=64M") < args.index("mydb")
