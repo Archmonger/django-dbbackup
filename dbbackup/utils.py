@@ -444,6 +444,15 @@ def filename_to_date(filename, datefmt=None):
     return None if datestring is None else datetime.strptime(datestring, datefmt)
 
 
+def normalize_database_name(database_name: str) -> str:
+    """Normalize a database name the same way :func:`filename_generate` does."""
+    if "/" in database_name:
+        database_name = os.path.basename(database_name)
+    if "." in database_name:
+        database_name = database_name.split(".")[0]
+    return database_name
+
+
 def filename_generate(extension, database_name="", servername=None, content_type="db", wildcard=None):
     """
     Create a new backup filename.
@@ -467,10 +476,7 @@ def filename_generate(extension, database_name="", servername=None, content_type
     :rtype: ``str`
     """
     if content_type == "db":
-        if "/" in database_name:
-            database_name = os.path.basename(database_name)
-        if "." in database_name:
-            database_name = database_name.split(".")[0]
+        database_name = normalize_database_name(database_name)
         template = settings.FILENAME_TEMPLATE
     elif content_type == "media":
         template = settings.MEDIA_FILENAME_TEMPLATE
@@ -491,6 +497,28 @@ def filename_generate(extension, database_name="", servername=None, content_type
         filename = REG_FILENAME_CLEAN.sub("-", filename)
         filename = filename.removeprefix("-")
     return filename
+
+
+def database_filename_regex(database_name: str, servername: str | None = None) -> re.Pattern[str]:
+    """
+    Compile a regex matching filenames generated from ``FILENAME_TEMPLATE`` for the given database.
+
+    :param database_name: Database alias from ``DATABASES``
+    :param servername: Name of the server that created the backup (empty string matches an empty
+                       hostname; ``None`` matches any non-empty server name)
+    """
+    date_pattern = REG_FILENAME_CLEAN.sub("-", datefmt_to_regex(settings.DATE_FORMAT).pattern)
+    params = {
+        "servername": "\0" if servername is None else servername,
+        "datetime": "\x01",
+        "databasename": normalize_database_name(database_name),
+        "extension": "\0",
+        "content_type": "db",
+    }
+    rendered = settings.FILENAME_TEMPLATE.format(**params)
+    rendered = REG_FILENAME_CLEAN.sub("-", rendered).removeprefix("-")
+    parts = [".+".join(map(re.escape, chunk.split("\0"))) for chunk in rendered.split("\x01")]
+    return re.compile(date_pattern.join(parts))
 
 
 def _get_function_from_path(func_or_path):

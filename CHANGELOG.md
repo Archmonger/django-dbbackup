@@ -18,6 +18,10 @@ Don't forget to remove deprecated code on each major release!
 
 - Added `--dump-suffix` to `dbbackup` and `--restore-suffix` to `dbrestore` to override `DUMP_SUFFIX` and `RESTORE_SUFFIX` per invocation for command-line database connectors.
 
+### Fixed
+
+- `dbbackup --clean` and `dbrestore --database` no longer use the backups of another database when the database alias is part of its filenames, such as `app` and `app_archive`, or a server name which contains the alias.
+
 ## [5.4.6] - 2026-12-25
 
 ### Security
