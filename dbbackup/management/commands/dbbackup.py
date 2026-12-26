@@ -8,7 +8,7 @@ from django.core.files.base import ContentFile
 from django.core.management.base import CommandError
 
 from dbbackup import settings, utils
-from dbbackup.db.base import get_connector
+from dbbackup.db.base import BaseCommandDBConnector, get_connector
 from dbbackup.management.commands._base import BaseDbBackupCommand, make_option
 from dbbackup.signals import post_backup, pre_backup
 from dbbackup.storage import StorageError, get_storage
@@ -48,7 +48,11 @@ class Command(BaseDbBackupCommand):
         make_option(
             "--dump-suffix",
             default=None,
-            help="Additional suffix arguments passed to the database dump command.",
+            help=(
+                "Additional arguments appended to the database dump command "
+                "(command-line connectors only; overrides DBBACKUP_CONNECTORS DUMP_SUFFIX). "
+                "Use '=' for values starting with '-', e.g. --dump-suffix='--no-owner'."
+            ),
         ),
     )
 
@@ -129,6 +133,15 @@ class Command(BaseDbBackupCommand):
         """
         self.logger.info("Backing Up Database: %s", database["NAME"])
 
+        if self.dump_suffix is not None:
+            if isinstance(self.connector, BaseCommandDBConnector):
+                self.connector.dump_suffix = self.dump_suffix
+            else:
+                self.logger.warning(
+                    "--dump-suffix is only supported by command-line connectors; ignoring for %s.",
+                    self.connector.__class__.__name__,
+                )
+
         # Send pre_backup signal
         pre_backup.send(
             sender=self.__class__,
@@ -142,8 +155,6 @@ class Command(BaseDbBackupCommand):
 
         if self.schemas:
             self.connector.schemas = self.schemas
-        if self.dump_suffix is not None:
-            self.connector.dump_suffix = self.dump_suffix
 
         outputfile = self.connector.create_dump()
 

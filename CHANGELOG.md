@@ -14,7 +14,9 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
-- Nothing (yet)!
+### Added
+
+- Added `--dump-suffix` to `dbbackup` and `--restore-suffix` to `dbrestore` to override `DUMP_SUFFIX` and `RESTORE_SUFFIX` per invocation for command-line database connectors.
 
 ## [5.4.6] - 2026-12-25
 
