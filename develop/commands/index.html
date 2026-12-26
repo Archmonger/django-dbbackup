@@ -6,7 +6,8 @@ Writing<span class=w> </span>file<span class=w> </span>to<span class=w> </span>t
 <span class=go>usage: manage.py dbbackup [-h] [--noinput] [-q] [-c] [-d DATABASE]</span>
 <span class=go>                          [-s SERVERNAME] [-z] [-e] [-o OUTPUT_FILENAME]</span>
 <span class=go>                          [-O OUTPUT_PATH] [-x EXCLUDE_TABLES] [-n SCHEMA]</span>
-<span class=go>                          [--version] [-v {0,1,2,3}] [--settings SETTINGS]</span>
+<span class=go>                          [--dump-suffix DUMP_SUFFIX] [--version]</span>
+<span class=go>                          [-v {0,1,2,3}] [--settings SETTINGS]</span>
 <span class=go>                          [--pythonpath PYTHONPATH] [--traceback] [--no-color]</span>
 <span class=go>                          [--force-color] [--skip-checks]</span>
 
@@ -35,6 +36,11 @@ Writing<span class=w> </span>file<span class=w> </span>to<span class=w> </span>t
 <span class=go>  -n SCHEMA, --schema SCHEMA</span>
 <span class=go>                        Specify schema(s) to backup. Can be used multiple</span>
 <span class=go>                        times.</span>
+<span class=go>  --dump-suffix DUMP_SUFFIX</span>
+<span class=go>                        Additional arguments appended to the database dump</span>
+<span class=go>                        command (command-line connectors only; overrides</span>
+<span class=go>                        DBBACKUP_CONNECTORS DUMP_SUFFIX). Use '=' for values</span>
+<span class=go>                        starting with '-', e.g. --dump-suffix='--no-owner'.</span>
 <span class=go>  --version             Show program's version number and exit.</span>
 <span class=go>  -v {0,1,2,3}, --verbosity {0,1,2,3}</span>
 <span class=go>                        Verbosity level; 0=minimal output, 1=normal output,</span>
@@ -59,7 +65,8 @@ Restore<span class=w> </span>tempfile<span class=w> </span>created:<span class=w
 <span class=go>usage: manage.py dbrestore [-h] [--noinput] [-q] [-d DATABASE]</span>
 <span class=go>                           [-i INPUT_FILENAME] [-I INPUT_PATH] [-s SERVERNAME]</span>
 <span class=go>                           [-c] [-p PASSPHRASE] [-z] [-n SCHEMA] [-r]</span>
-<span class=go>                           [--pg-options PG_OPTIONS] [--version]</span>
+<span class=go>                           [--pg-options PG_OPTIONS]</span>
+<span class=go>                           [--restore-suffix RESTORE_SUFFIX] [--version]</span>
 <span class=go>                           [-v {0,1,2,3}] [--settings SETTINGS]</span>
 <span class=go>                           [--pythonpath PYTHONPATH] [--traceback]</span>
 <span class=go>                           [--no-color] [--force-color] [--skip-checks]</span>
@@ -92,6 +99,12 @@ Restore<span class=w> </span>tempfile<span class=w> </span>created:<span class=w
 <span class=go>  --pg-options PG_OPTIONS</span>
 <span class=go>                        Additional pg_restore options, e.g. '--if-exists --no-</span>
 <span class=go>                        owner'. Use quotes.</span>
+<span class=go>  --restore-suffix RESTORE_SUFFIX</span>
+<span class=go>                        Additional arguments appended to the database restore</span>
+<span class=go>                        command (command-line connectors only; overrides</span>
+<span class=go>                        DBBACKUP_CONNECTORS RESTORE_SUFFIX). Use '=' for</span>
+<span class=go>                        values starting with '-', e.g. --restore-suffix='--no-</span>
+<span class=go>                        privileges'.</span>
 <span class=go>  --version             Show program's version number and exit.</span>
 <span class=go>  -v {0,1,2,3}, --verbosity {0,1,2,3}</span>
 <span class=go>                        Verbosity level; 0=minimal output, 1=normal output,</span>
