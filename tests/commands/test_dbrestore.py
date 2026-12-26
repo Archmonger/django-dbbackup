@@ -15,11 +15,13 @@ from django.core.files import File
 from django.core.management.base import CommandError
 from django.test import TestCase, TransactionTestCase, override_settings
 
+from dbbackup import settings as dbbackup_settings
 from dbbackup import utils
 from dbbackup.db.base import get_connector
 from dbbackup.db.exceptions import RestoreError
 from dbbackup.db.mongodb import MongoDumpConnector
-from dbbackup.db.postgresql import PgDumpConnector
+from dbbackup.db.postgresql import PgDumpBinaryConnector, PgDumpConnector
+from dbbackup.db.sqlite import SqliteBackupConnector
 from dbbackup.management.commands.dbbackup import Command as DbbackupCommand
 from dbbackup.management.commands.dbrestore import Command as DbrestoreCommand
 from dbbackup.settings import HOSTNAME
@@ -313,3 +315,103 @@ class DbMongoRestoreCommandRestoreBackupTest(TestCase):
             HANDLED_FILES["written_files"].append((TARED_FILE, f))
             self.command._restore_backup()
             assert mock_runcommands.called
+
+
+@patch("dbbackup.management.commands._base.input", return_value="y")
+class DbrestoreCommandRestoreSuffixTest(TransactionTestCase):
+    def setUp(self):
+        self.command = DbrestoreCommand()
+        self.command.stdout = DEV_NULL
+        HANDLED_FILES.clean()
+        HANDLED_FILES["written_files"].append((utils.filename_generate("default"), File(get_dump())))
+
+    def tearDown(self):
+        clean_gpg_keys()
+
+    def test_cli_parses_restore_suffix(self, *args):
+        parser = self.command.create_parser("manage.py", "dbrestore")
+        options = parser.parse_args(["--restore-suffix=--no-privileges"])
+        assert options.restore_suffix == "--no-privileges"
+
+    def test_restore_suffix_overrides_connector_setting(self, *args):
+        with (
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {
+                    "default": {
+                        "CONNECTOR": "dbbackup.db.postgresql.PgDumpBinaryConnector",
+                        "RESTORE_SUFFIX": "--from-settings",
+                    }
+                },
+                clear=True,
+            ),
+            patch(
+                "dbbackup.db.postgresql.PgDumpBinaryConnector.run_command",
+                return_value=(BytesIO(), BytesIO()),
+            ) as mock_run_command,
+        ):
+            self.command.handle(verbosity=1, interactive=False, restore_suffix="--no-privileges")
+
+        assert isinstance(self.command.connector, PgDumpBinaryConnector)
+        assert self.command.connector.restore_suffix == "--no-privileges"
+        built_cmd = mock_run_command.call_args[0][0]
+        assert built_cmd.endswith(" --no-privileges"), built_cmd
+        assert "--from-settings" not in built_cmd
+
+    def test_omitted_restore_suffix_preserves_connector_setting(self, *args):
+        with (
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {
+                    "default": {
+                        "CONNECTOR": "dbbackup.db.postgresql.PgDumpBinaryConnector",
+                        "RESTORE_SUFFIX": "--from-settings",
+                    }
+                },
+                clear=True,
+            ),
+            patch(
+                "dbbackup.db.postgresql.PgDumpBinaryConnector.run_command",
+                return_value=(BytesIO(), BytesIO()),
+            ) as mock_run_command,
+        ):
+            self.command.handle(verbosity=1, interactive=False)
+
+        assert self.command.connector.restore_suffix == "--from-settings"
+        built_cmd = mock_run_command.call_args[0][0]
+        assert built_cmd.endswith(" --from-settings"), built_cmd
+
+    def test_empty_restore_suffix_clears_connector_setting(self, *args):
+        with (
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {
+                    "default": {
+                        "CONNECTOR": "dbbackup.db.postgresql.PgDumpBinaryConnector",
+                        "RESTORE_SUFFIX": "--from-settings",
+                    }
+                },
+                clear=True,
+            ),
+            patch(
+                "dbbackup.db.postgresql.PgDumpBinaryConnector.run_command",
+                return_value=(BytesIO(), BytesIO()),
+            ) as mock_run_command,
+        ):
+            self.command.handle(verbosity=1, interactive=False, restore_suffix="")
+
+        assert self.command.connector.restore_suffix == ""
+        built_cmd = mock_run_command.call_args[0][0]
+        assert "--from-settings" not in built_cmd
+
+    def test_restore_suffix_warns_for_non_command_connector(self, *args):
+        with (
+            patch("dbbackup.db.sqlite.SqliteBackupConnector.restore_dump") as mock_restore_dump,
+            self.assertLogs("dbbackup.command", level="WARNING") as logs,
+        ):
+            self.command.handle(verbosity=1, interactive=False, restore_suffix="--no-privileges")
+
+        assert isinstance(self.command.connector, SqliteBackupConnector)
+        assert not hasattr(self.command.connector, "restore_suffix")
+        mock_restore_dump.assert_called_once()
+        assert any("--restore-suffix is only supported by command-line connectors" in msg for msg in logs.output)

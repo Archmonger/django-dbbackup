@@ -14,7 +14,7 @@ from django.core.management.base import CommandError
 from django.db import connection
 
 from dbbackup import utils
-from dbbackup.db.base import DEFAULT_CONNECTOR, get_allowed_connectors, get_connector
+from dbbackup.db.base import DEFAULT_CONNECTOR, BaseCommandDBConnector, get_allowed_connectors, get_connector
 from dbbackup.db.exceptions import RestoreError
 from dbbackup.management.commands._base import BaseDbBackupCommand, make_option
 from dbbackup.signals import post_restore, pre_restore
@@ -26,6 +26,7 @@ class Command(BaseDbBackupCommand):
     content_type = "db"
     no_drop = False
     pg_options = ""
+    restore_suffix = None
     input_database_name = None
     database_name = None
     database = None
@@ -65,6 +66,15 @@ class Command(BaseDbBackupCommand):
             default="",
             help="Additional pg_restore options, e.g. '--if-exists --no-owner'. Use quotes.",
         ),
+        make_option(
+            "--restore-suffix",
+            default=None,
+            help=(
+                "Additional arguments appended to the database restore command "
+                "(command-line connectors only; overrides DBBACKUP_CONNECTORS RESTORE_SUFFIX). "
+                "Use '=' for values starting with '-', e.g. --restore-suffix='--no-privileges'."
+            ),
+        ),
     )
 
     def handle(self, *args, **options):
@@ -87,6 +97,7 @@ class Command(BaseDbBackupCommand):
             self.storage = get_storage()
             self.no_drop = options.get("no_drop")
             self.pg_options = options.get("pg_options", "")
+            self.restore_suffix = options.get("restore_suffix")
             self.schemas = options.get("schema")
             self._restore_backup()
         except (RestoreError, StorageError) as err:
@@ -263,6 +274,14 @@ class Command(BaseDbBackupCommand):
             self.connector.drop = False
         if self.pg_options:
             self.connector.pg_options = self.pg_options
+        if self.restore_suffix is not None:
+            if isinstance(self.connector, BaseCommandDBConnector):
+                self.connector.restore_suffix = self.restore_suffix
+            else:
+                self.logger.warning(
+                    "--restore-suffix is only supported by command-line connectors; ignoring for %s.",
+                    self.connector.__class__.__name__,
+                )
         self.connector.restore_dump(input_file)
 
         # Send post_restore signal
