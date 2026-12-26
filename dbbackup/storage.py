@@ -4,6 +4,7 @@ Utils for handle files.
 
 import contextlib
 import logging
+import string
 from datetime import datetime, timezone
 
 from django.conf import settings as django_settings
@@ -140,7 +141,7 @@ class Storage:
             files = [f for f in files if ".tar" not in f]
         if database:
             files = [f for f in files if database in f]
-            files = [f for f in files if not self._is_from_other_database(f, database, servername)]
+            files = self._exclude_other_databases(files, database, servername)
         if servername:
             files = [f for f in files if servername in f]
         return files
@@ -289,26 +290,57 @@ class Storage:
                 self.delete_file(metadata_filename)
 
     @staticmethod
-    def _is_from_other_database(filename: str, database: str, servername: str | None = None) -> bool:
+    def _exclude_other_databases(files: list[str], database: str, servername: str | None = None) -> list[str]:
         """
-        Check if a file belongs to another database, although its name contains ``database``.
+        Exclude files that belong to another configured database even though their name contains ``database``.
         For example, ``app`` is also in the filenames of a database ``app_archive`` or a server ``web-app``.
         """
         # ``listbackups --database`` also accepts a part of an alias
-        if database not in django_settings.DATABASES:
-            return False
-        # The filenames of a custom function can't be mapped to a database
-        if callable(settings.FILENAME_TEMPLATE) or "{databasename}" not in settings.FILENAME_TEMPLATE:
-            return False
+        if not files or database not in django_settings.DATABASES:
+            return files
+        # The filenames of a custom function or template without {databasename} can't be mapped to a database
+        template = settings.FILENAME_TEMPLATE
+        if callable(template):
+            return files
+        try:
+            field_names = {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
+        except ValueError:
+            return files
+        if "databasename" not in field_names:
+            return files
+
+        def _rendered_alias_len(alias: str) -> int:
+            return len(utils.REG_FILENAME_CLEAN.sub("-", utils.normalize_database_name(alias)).strip("-"))
+
+        aliases = [(alias, _rendered_alias_len(alias)) for alias in django_settings.DATABASES]
+        target_len = _rendered_alias_len(database)
+
+        if "servername" in field_names:
+            known_server = servername or settings.HOSTNAME
+            servers = (known_server, None) if known_server is not None else (None,)
+        else:
+            servers = (None,)
+
         # A filename can fit more than one database, such as "app-web-1-..." for "app" and "app-web". A match with
         # the known server name is the best one, then the longest alias.
-        for server in (servername or settings.HOSTNAME, None):
-            matches = [
-                alias for alias in django_settings.DATABASES if utils.filename_matches_database(filename, alias, server)
-            ]
-            if matches:
-                return database not in matches or len(max(matches, key=len)) > len(database)
-        return False
+        passes = [
+            [(alias, alias_len, utils.database_filename_regex(alias, server)) for alias, alias_len in aliases]
+            for server in servers
+        ]
+
+        filtered = []
+        for filename in files:
+            excluded = False
+            for compiled in passes:
+                matches = [(alias, alias_len) for alias, alias_len, rx in compiled if rx.fullmatch(filename)]
+                if matches:
+                    matched_aliases = {alias for alias, _ in matches}
+                    best_len = max(alias_len for _, alias_len in matches)
+                    excluded = database not in matched_aliases or best_len > target_len
+                    break
+            if not excluded:
+                filtered.append(filename)
+        return filtered
 
     @staticmethod
     def _filename_to_date_or_min(filename: str) -> datetime:
