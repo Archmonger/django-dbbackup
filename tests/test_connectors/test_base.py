@@ -9,7 +9,13 @@ from django.test import TestCase
 
 from dbbackup import settings as dbbackup_settings
 from dbbackup.db import exceptions
-from dbbackup.db.base import BaseCommandDBConnector, BaseDBConnector, _split_command, get_connector
+from dbbackup.db.base import (
+    BaseCommandDBConnector,
+    BaseDBConnector,
+    _split_command,
+    get_allowed_connectors,
+    get_connector,
+)
 
 
 class GetConnectorTest(TestCase):
@@ -84,6 +90,29 @@ class GetConnectorTest(TestCase):
         assert connector.restore_suffix == " --skip-ssl"
         # The mapping must be left untouched for the rest of the session.
         assert dbbackup_settings.CONNECTORS == configured
+
+
+class AllowedConnectorsTest(TestCase):
+    def test_allowed_connectors_include_trusted_sources(self):
+        with (
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {"default": {"CONNECTOR": "my.configured.Connector"}},
+                clear=True,
+            ),
+            patch.dict(
+                dbbackup_settings.CUSTOM_CONNECTOR_MAPPING,
+                {"my.custom.engine": "my.mapped.Connector"},
+            ),
+        ):
+            allowed = get_allowed_connectors()
+
+        assert "dbbackup.db.sqlite.SqliteBackupConnector" in allowed
+        assert "dbbackup.db.mysql.MysqlDumpConnector" in allowed
+        assert "dbbackup.db.django.DjangoConnector" in allowed
+        assert "my.configured.Connector" in allowed
+        assert "my.mapped.Connector" in allowed
+        assert "os.system" not in allowed
 
 
 class BaseDBConnectorTest(TestCase):

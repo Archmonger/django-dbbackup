@@ -16,6 +16,13 @@ Don't forget to remove deprecated code on each major release!
 
 - Nothing (yet)!
 
+## [5.4.6] - 2026-12-25
+
+### Security
+
+- `dbrestore` now rejects connector paths from backup metadata unless they are listed in `CONNECTOR_MAPPING`, `DBBACKUP_CONNECTOR_MAPPING`, or `DBBACKUP_CONNECTORS`, or are the default connector. Previously, a tampered `.metadata` sidecar could make restore import and call an arbitrary dotted Python path; metadata is read before GPG decryption, so encrypted backups were affected too.
+- PostgreSQL identity-column restores now only rewrite top-level, single-statement `ALTER TABLE ... ALTER COLUMN ... DROP DEFAULT;` lines from the dump's leading clean section. Dump content inside quoted strings or identifiers, comments, and dollar-quoted bodies is ignored, and extraction stops at the first top-level `CREATE`, `COPY`, or `INSERT INTO` statement, preventing crafted backup content from injecting SQL into the `psql` identity prelude.
+
 ## [5.4.5] - 2026-12-11
 
 ### Fixed
@@ -431,7 +438,8 @@ Don't forget to remove deprecated code on each major release!
 
 - Miscellaneous maintenance and minor bug fixes.
 
-[Unreleased]: https://github.com/Archmonger/django-dbbackup/compare/5.4.5...HEAD
+[Unreleased]: https://github.com/Archmonger/django-dbbackup/compare/5.4.6...HEAD
+[5.4.6]: https://github.com/Archmonger/django-dbbackup/compare/5.4.5...5.4.6
 [5.4.5]: https://github.com/Archmonger/django-dbbackup/compare/5.4.4...5.4.5
 [5.4.4]: https://github.com/Archmonger/django-dbbackup/compare/5.4.3...5.4.4
 [5.4.3]: https://github.com/Archmonger/django-dbbackup/compare/5.4.2...5.4.3
