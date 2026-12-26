@@ -10,9 +10,9 @@ from dbbackup.db.postgresql import (
     PgDumpBinaryConnector,
     PgDumpConnector,
     PgDumpGisConnector,
+    _identity_prelude_file,
     _identity_prelude_from_sql,
     _identity_prelude_from_text_dump,
-    _identity_prelude_file,
     parse_postgres_settings,
 )
 
@@ -462,6 +462,92 @@ class IdentityColumnRestoreTest(TestCase):
             b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP IDENTITY IF EXISTS;\n"
         )
 
+    def test_identity_prelude_rejects_injected_semicolon_comment(self):
+        for payload in (
+            b"ALTER TABLE public.x ALTER COLUMN id; SELECT 1; -- DROP DEFAULT;\n",
+            b"ALTER TABLE IF EXISTS public.no_such_table ALTER COLUMN id DROP DEFAULT; SELECT 1; -- DROP DEFAULT;\n",
+        ):
+            with self.subTest(payload=payload):
+                assert _identity_prelude_from_sql(payload) == b""
+                assert _identity_prelude_from_text_dump(BytesIO(payload)) == b""
+
+    def test_identity_prelude_ignores_multiline_quoted_identifiers(self):
+        sql = b'DROP TABLE IF EXISTS public."t\nALTER TABLE public.x ALTER COLUMN id DROP DEFAULT;\n";\n'
+        assert _identity_prelude_from_sql(sql) == b""
+        assert _identity_prelude_from_text_dump(BytesIO(sql)) == b""
+
+    def test_identity_prelude_ignores_block_comments(self):
+        sql = (
+            b"/*\n"
+            b"ALTER TABLE public.x ALTER COLUMN id DROP DEFAULT;\n"
+            b"/* nested */\n"
+            b"*/\n"
+            b"ALTER TABLE public.t ALTER COLUMN id DROP DEFAULT;\n"
+        )
+        expected = b"ALTER TABLE public.t ALTER COLUMN id DROP IDENTITY IF EXISTS;\n"
+        assert _identity_prelude_from_sql(sql) == expected
+        assert _identity_prelude_from_text_dump(BytesIO(sql)) == expected
+
+    def test_identity_prelude_ignores_dollar_quoted_bodies(self):
+        sql = (
+            b"SELECT $body$\n"
+            b"ALTER TABLE public.x ALTER COLUMN id DROP DEFAULT;\n"
+            b"$body$;\n"
+            b"ALTER TABLE public.t ALTER COLUMN id DROP DEFAULT;\n"
+        )
+        expected = b"ALTER TABLE public.t ALTER COLUMN id DROP IDENTITY IF EXISTS;\n"
+        assert _identity_prelude_from_sql(sql) == expected
+        assert _identity_prelude_from_text_dump(BytesIO(sql)) == expected
+
+        sql = (
+            b"ALTER TABLE public.t$body$ ALTER COLUMN id DROP DEFAULT;\n"
+            b"ALTER TABLE public.t ALTER COLUMN id DROP DEFAULT;\n"
+        )
+        expected = (
+            b"ALTER TABLE public.t$body$ ALTER COLUMN id DROP IDENTITY IF EXISTS;\n"
+            b"ALTER TABLE public.t ALTER COLUMN id DROP IDENTITY IF EXISTS;\n"
+        )
+        assert _identity_prelude_from_sql(sql) == expected
+        assert _identity_prelude_from_text_dump(BytesIO(sql)) == expected
+
+    def test_identity_prelude_ignores_multiline_single_quoted_strings(self):
+        sql = (
+            b"SELECT E'foo \\' ;\n"
+            b"ALTER TABLE public.x ALTER COLUMN id DROP DEFAULT;\n"
+            b"';\n"
+        )
+        assert _identity_prelude_from_sql(sql) == b""
+        assert _identity_prelude_from_text_dump(BytesIO(sql)) == b""
+
+    def test_identity_prelude_stops_at_create_copy_or_insert(self):
+        for statement in (
+            b"CREATE TABLE public.t (id bigint);\n",
+            b"COPY public.t FROM stdin;\n",
+            b"INSERT INTO public.t VALUES (1);\n",
+        ):
+            sql = (
+                b"ALTER TABLE public.t ALTER COLUMN id DROP DEFAULT;\n"
+                + statement
+                + b"ALTER TABLE public.other ALTER COLUMN id DROP DEFAULT;\n"
+            )
+            expected = b"ALTER TABLE public.t ALTER COLUMN id DROP IDENTITY IF EXISTS;\n"
+            with self.subTest(statement=statement):
+                assert _identity_prelude_from_sql(sql) == expected
+                assert _identity_prelude_from_text_dump(BytesIO(sql)) == expected
+
+    def test_identity_prelude_accepts_only_expected_alter_table_forms(self):
+        sql = (
+            b"ALTER TABLE IF EXISTS ONLY public.t ALTER COLUMN id DROP DEFAULT;\n"
+            b"ALTER TABLE public.t ALTER COLUMN id DROP DEFAULT; -- trailing comment\n"
+            b"ALTER TABLE public.t ALTER COLUMN id DROP DEFAULT;\n"
+        )
+        expected = (
+            b"ALTER TABLE IF EXISTS ONLY public.t ALTER COLUMN id DROP IDENTITY IF EXISTS;\n"
+            b"ALTER TABLE public.t ALTER COLUMN id DROP IDENTITY IF EXISTS;\n"
+        )
+        assert _identity_prelude_from_sql(sql) == expected
+        assert _identity_prelude_from_text_dump(BytesIO(sql)) == expected
+
     @patch("dbbackup.db.postgresql._identity_prelude_file")
     @patch("dbbackup.db.postgresql.PgDumpConnector.run_command")
     def test_restore_text_dump_over_identity_columns(
@@ -492,6 +578,25 @@ class IdentityColumnRestoreTest(TestCase):
         self.connector._target_has_identity_columns = Mock(return_value=False)
         dump = BytesIO(
             b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"
+        )
+
+        self.connector.restore_dump(dump)
+
+        command = mock_run_command.call_args[0][0]
+        assert "-f " not in command
+        assert command.strip().endswith(" dbname")
+
+    @patch("dbbackup.db.postgresql.PgDumpConnector.run_command")
+    def test_restore_text_dump_ignores_malicious_identifier_in_clean_section(
+        self, mock_run_command
+    ):
+        mock_run_command.return_value = (BytesIO(), BytesIO())
+        self.connector._target_has_identity_columns = Mock(return_value=True)
+        self.connector.drop = False
+        dump = BytesIO(
+            b'DROP TABLE IF EXISTS public."t\n'
+            b"ALTER TABLE public.x ALTER COLUMN id; SELECT 1; -- DROP DEFAULT;\n"
+            b'";\nCREATE TABLE public.t (id bigint);\n'
         )
 
         self.connector.restore_dump(dump)

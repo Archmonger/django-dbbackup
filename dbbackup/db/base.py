@@ -40,6 +40,19 @@ if settings.CUSTOM_CONNECTOR_MAPPING:
     CONNECTOR_MAPPING.update(settings.CUSTOM_CONNECTOR_MAPPING)
 
 
+def get_allowed_connectors() -> set[str]:
+    """Return dotted connector paths permitted to be loaded from backup metadata."""
+    allowed = set(CONNECTOR_MAPPING.values())
+    if settings.CUSTOM_CONNECTOR_MAPPING:
+        allowed.update(settings.CUSTOM_CONNECTOR_MAPPING.values())
+    allowed.add(DEFAULT_CONNECTOR)
+    for connector_settings in settings.CONNECTORS.values():
+        connector = connector_settings.get("CONNECTOR")
+        if connector:
+            allowed.add(connector)
+    return allowed
+
+
 def get_connector(database_name: str | None = None, *, connector_path: str | None = None):
     """
     Get a connector from its database key in settings.

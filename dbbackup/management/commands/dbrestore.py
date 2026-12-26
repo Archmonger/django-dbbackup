@@ -14,7 +14,7 @@ from django.core.management.base import CommandError
 from django.db import connection
 
 from dbbackup import utils
-from dbbackup.db.base import get_connector
+from dbbackup.db.base import DEFAULT_CONNECTOR, get_allowed_connectors, get_connector
 from dbbackup.db.exceptions import RestoreError
 from dbbackup.management.commands._base import BaseDbBackupCommand, make_option
 from dbbackup.signals import post_restore, pre_restore
@@ -144,10 +144,20 @@ class Command(BaseDbBackupCommand):
             return None
 
         backup_engine = metadata.get("engine")
-        current_engine = settings.DATABASES[self.database_name]["ENGINE"]
         backup_connector = metadata.get("connector")
 
-        if backup_engine != current_engine and backup_connector != "dbbackup.db.django.DjangoConnector":
+        if "connector" in metadata and (
+            not isinstance(backup_connector, str) or backup_connector not in get_allowed_connectors()
+        ):
+            msg = (
+                f"Connector '{backup_connector}' from metadata is not allowed; only connectors listed in "
+                "CONNECTOR_MAPPING, DBBACKUP_CONNECTOR_MAPPING, DBBACKUP_CONNECTORS, or the default "
+                "connector may be used."
+            )
+            raise CommandError(msg)
+
+        current_engine = settings.DATABASES[self.database_name]["ENGINE"]
+        if backup_engine != current_engine and backup_connector != DEFAULT_CONNECTOR:
             msg = (
                 f"Backup file '{filename}' was created with database engine '{backup_engine}', "
                 f"but you are restoring to a database using '{current_engine}'. "
