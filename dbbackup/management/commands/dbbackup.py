@@ -8,7 +8,7 @@ from django.core.files.base import ContentFile
 from django.core.management.base import CommandError
 
 from dbbackup import settings, utils
-from dbbackup.db.base import get_connector
+from dbbackup.db.base import BaseCommandDBConnector, get_connector
 from dbbackup.management.commands._base import BaseDbBackupCommand, make_option
 from dbbackup.signals import post_backup, pre_backup
 from dbbackup.storage import StorageError, get_storage
@@ -17,6 +17,7 @@ from dbbackup.storage import StorageError, get_storage
 class Command(BaseDbBackupCommand):
     help = "Backup a database, encrypt and/or compress."
     content_type = "db"
+    dump_suffix = None
 
     option_list = (
         *BaseDbBackupCommand.option_list,
@@ -44,6 +45,15 @@ class Command(BaseDbBackupCommand):
             default=[],
             help="Specify schema(s) to backup. Can be used multiple times.",
         ),
+        make_option(
+            "--dump-suffix",
+            default=None,
+            help=(
+                "Additional arguments appended to the database dump command "
+                "(command-line connectors only; overrides DBBACKUP_CONNECTORS DUMP_SUFFIX). "
+                "Use '=' for values starting with '-', e.g. --dump-suffix='--no-owner'."
+            ),
+        ),
     )
 
     @utils.email_uncaught_exception
@@ -63,6 +73,7 @@ class Command(BaseDbBackupCommand):
         self.exclude_tables = options.get("exclude_tables")
         self.storage = get_storage()
         self.schemas = options.get("schema")
+        self.dump_suffix = options.get("dump_suffix")
 
         self.database = options.get("database") or ""
 
@@ -121,6 +132,15 @@ class Command(BaseDbBackupCommand):
         Save a new backup file.
         """
         self.logger.info("Backing Up Database: %s", database["NAME"])
+
+        if self.dump_suffix is not None:
+            if isinstance(self.connector, BaseCommandDBConnector):
+                self.connector.dump_suffix = self.dump_suffix
+            else:
+                self.logger.warning(
+                    "--dump-suffix is only supported by command-line connectors; ignoring for %s.",
+                    self.connector.__class__.__name__,
+                )
 
         # Send pre_backup signal
         pre_backup.send(

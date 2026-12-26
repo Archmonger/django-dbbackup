@@ -476,13 +476,13 @@ class PgDumpBinaryConnector(PgDumpConnector):
 
     def _pg_options_allow_sql_generation(self) -> bool:
         """
-        Return whether ``pg_options`` can be combined with ``pg_restore -f``.
+        Return whether ``pg_options`` and ``restore_suffix`` can be combined with ``pg_restore -f``.
 
         ``--jobs``, ``--dbname``, ``--file`` and ``--role`` are incompatible with
         writing the archive to standard output, which the identity-column restore
         requires.  ``--role`` would be silently ignored by ``pg_restore -f``.
         """
-        for option in self._pg_options_tokens():
+        for option in self._restore_option_tokens():
             if option in (
                 "-j",
                 "--jobs",
@@ -511,15 +511,26 @@ class PgDumpBinaryConnector(PgDumpConnector):
             return _split_command(options)
         return list(options)
 
+    def _restore_suffix_tokens(self) -> list[str]:
+        """Return ``restore_suffix`` as a list of command line arguments."""
+        suffix = self.restore_suffix or []
+        if isinstance(suffix, str):
+            return _split_command(suffix)
+        return list(suffix)
+
+    def _restore_option_tokens(self) -> list[str]:
+        """Return combined ``pg_options`` and ``restore_suffix`` arguments."""
+        return [*self._pg_options_tokens(), *self._restore_suffix_tokens()]
+
     def _pg_options_select_pre_data(self) -> bool:
         """
-        Return whether ``pg_options`` restores the pre-data section.
+        Return whether ``pg_options`` and ``restore_suffix`` restore the pre-data section.
 
         Only the pre-data section contains the clean statements which drop
         serial defaults, so the identity-column workaround is unnecessary when
         the caller restores data or post-data only.
         """
-        options = self._pg_options_tokens()
+        options = self._restore_option_tokens()
         if "-a" in options or "--data-only" in options:
             return False
 
@@ -534,10 +545,10 @@ class PgDumpBinaryConnector(PgDumpConnector):
         return not sections or "pre-data" in sections
 
     def _pg_options_single_transaction(self) -> bool:
-        """Return whether ``pg_options`` asks for a single transaction."""
+        """Return whether ``pg_options`` or ``restore_suffix`` asks for a single transaction."""
         return any(
             option in ("-1", "--single-transaction")
-            for option in self._pg_options_tokens()
+            for option in self._restore_option_tokens()
         )
 
     def _build_pg_restore_sql_cmd(self, pre_data: bool = False) -> str:
@@ -583,11 +594,11 @@ class PgDumpBinaryConnector(PgDumpConnector):
             cmd.append("--section=pre-data")
 
         if self.restore_suffix:
-            cmd.extend(
-                self.restore_suffix
-                if isinstance(self.restore_suffix, list)
-                else [self.restore_suffix]
-            )
+            suffix_options = [
+                option for option in self._restore_suffix_tokens() if option not in ("-1", "--single-transaction")
+            ]
+            if suffix_options:
+                cmd.append(" ".join(shlex.quote(option) for option in suffix_options))
 
         return " ".join(cmd)
 

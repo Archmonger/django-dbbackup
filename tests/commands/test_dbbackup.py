@@ -4,6 +4,7 @@ Tests for dbbackup command.
 
 import os
 import shutil
+from io import BytesIO
 from unittest.mock import patch
 
 GPG_AVAILABLE = shutil.which("gpg") is not None
@@ -11,8 +12,12 @@ GPG_AVAILABLE = shutil.which("gpg") is not None
 import pytest
 from django.test import TestCase
 
+from dbbackup import settings as dbbackup_settings
 from dbbackup.db.base import get_connector
+from dbbackup.db.postgresql import PgDumpConnector
+from dbbackup.db.sqlite import SqliteBackupConnector
 from dbbackup.management.commands.dbbackup import Command as DbbackupCommand
+from dbbackup.signals import pre_backup
 from dbbackup.storage import get_storage
 from tests.utils import (
     DEV_NULL,
@@ -221,3 +226,127 @@ class DbbackupCommandSaveNewMongoBackupTest(TestCase):
     def test_func(self, mock_run_commands, mock_handle_size):
         self.command._save_new_backup(TEST_DATABASE)
         assert mock_run_commands.called
+
+
+@patch("sys.stdout", DEV_NULL)
+class DbbackupCommandDumpSuffixTest(TestCase):
+    def setUp(self):
+        HANDLED_FILES.clean()
+        self.command = DbbackupCommand()
+        self.command.stdout = DEV_NULL
+
+    def test_cli_parses_dump_suffix(self):
+        parser = self.command.create_parser("manage.py", "dbbackup")
+        options = parser.parse_args(["--dump-suffix=--no-owner"])
+        assert options.dump_suffix == "--no-owner"
+
+    def test_dump_suffix_overrides_connector_setting(self):
+        with (
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {
+                    "default": {
+                        "CONNECTOR": "dbbackup.db.postgresql.PgDumpConnector",
+                        "DUMP_SUFFIX": "--from-settings",
+                    }
+                },
+                clear=True,
+            ),
+            patch(
+                "dbbackup.db.postgresql.PgDumpConnector.run_command",
+                return_value=(BytesIO(b"sql"), BytesIO()),
+            ) as mock_run_command,
+        ):
+            self.command.handle(verbosity=1, dump_suffix="--no-owner")
+
+        assert self.command.connector.dump_suffix == "--no-owner"
+        built_cmd = mock_run_command.call_args[0][0]
+        assert built_cmd.endswith(" --no-owner"), built_cmd
+        assert "--from-settings" not in built_cmd
+
+    def test_omitted_dump_suffix_preserves_connector_setting(self):
+        with (
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {
+                    "default": {
+                        "CONNECTOR": "dbbackup.db.postgresql.PgDumpConnector",
+                        "DUMP_SUFFIX": "--from-settings",
+                    }
+                },
+                clear=True,
+            ),
+            patch(
+                "dbbackup.db.postgresql.PgDumpConnector.run_command",
+                return_value=(BytesIO(b"sql"), BytesIO()),
+            ) as mock_run_command,
+        ):
+            self.command.handle(verbosity=1)
+
+        assert self.command.connector.dump_suffix == "--from-settings"
+        built_cmd = mock_run_command.call_args[0][0]
+        assert built_cmd.endswith(" --from-settings"), built_cmd
+
+    def test_empty_dump_suffix_clears_connector_setting(self):
+        with (
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {
+                    "default": {
+                        "CONNECTOR": "dbbackup.db.postgresql.PgDumpConnector",
+                        "DUMP_SUFFIX": "--from-settings",
+                    }
+                },
+                clear=True,
+            ),
+            patch(
+                "dbbackup.db.postgresql.PgDumpConnector.run_command",
+                return_value=(BytesIO(b"sql"), BytesIO()),
+            ) as mock_run_command,
+        ):
+            self.command.handle(verbosity=1, dump_suffix="")
+
+        assert self.command.connector.dump_suffix == ""
+        built_cmd = mock_run_command.call_args[0][0]
+        assert "--from-settings" not in built_cmd
+
+    def test_dump_suffix_set_before_pre_backup_signal(self):
+        seen = []
+
+        def receiver(sender, connector, **kwargs):
+            seen.append(connector.dump_suffix)
+
+        pre_backup.connect(receiver)
+        try:
+            connector = PgDumpConnector()
+            connector.dump_suffix = "--from-settings"
+            self.command.servername = "foo-server"
+            self.command.encrypt = False
+            self.command.compress = False
+            self.command.storage = get_storage()
+            self.command.filename = None
+            self.command.path = None
+            self.command.schemas = []
+            self.command.connector = connector
+            self.command.dump_suffix = "--no-owner"
+            with patch.object(connector, "run_command", return_value=(BytesIO(b"sql"), BytesIO())):
+                self.command._save_new_backup(TEST_DATABASE)
+        finally:
+            pre_backup.disconnect(receiver)
+
+        assert seen == ["--no-owner"]
+
+    def test_dump_suffix_warns_for_non_command_connector(self):
+        with (
+            patch(
+                "dbbackup.db.sqlite.SqliteBackupConnector.create_dump",
+                return_value=BytesIO(b"sqlite"),
+            ) as mock_create_dump,
+            self.assertLogs("dbbackup.command", level="WARNING") as logs,
+        ):
+            self.command.handle(verbosity=1, dump_suffix="--no-owner")
+
+        assert isinstance(self.command.connector, SqliteBackupConnector)
+        assert not hasattr(self.command.connector, "dump_suffix")
+        mock_create_dump.assert_called_once()
+        assert any("--dump-suffix is only supported by command-line connectors" in msg for msg in logs.output)
