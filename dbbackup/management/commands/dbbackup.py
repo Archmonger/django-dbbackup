@@ -3,6 +3,7 @@ Command for backup database.
 """
 
 import json
+import warnings
 
 from django.core.files.base import ContentFile
 from django.core.management.base import CommandError
@@ -17,6 +18,7 @@ from dbbackup.storage import StorageError, get_storage
 class Command(BaseDbBackupCommand):
     help = "Backup a database, encrypt and/or compress."
     content_type = "db"
+    dump_options = None
     dump_suffix = None
 
     option_list = (
@@ -46,12 +48,20 @@ class Command(BaseDbBackupCommand):
             help="Specify schema(s) to backup. Can be used multiple times.",
         ),
         make_option(
+            "--dump-options",
+            default=None,
+            help=(
+                "Additional options passed to the database dump command "
+                "(command-line connectors only; overrides DBBACKUP_CONNECTORS DUMP_OPTIONS). "
+                "Use '=' for values starting with '-', e.g. --dump-options='--no-owner'."
+            ),
+        ),
+        make_option(
             "--dump-suffix",
             default=None,
             help=(
-                "Additional arguments appended to the database dump command "
-                "(command-line connectors only; overrides DBBACKUP_CONNECTORS DUMP_SUFFIX). "
-                "Use '=' for values starting with '-', e.g. --dump-suffix='--no-owner'."
+                "Deprecated: use --dump-options instead. "
+                "Additional suffix arguments appended to the database dump command."
             ),
         ),
     )
@@ -73,7 +83,19 @@ class Command(BaseDbBackupCommand):
         self.exclude_tables = options.get("exclude_tables")
         self.storage = get_storage()
         self.schemas = options.get("schema")
+        self.dump_options = options.get("dump_options")
         self.dump_suffix = options.get("dump_suffix")
+        if self.dump_options is not None and self.dump_suffix is not None:
+            msg = "Cannot combine --dump-options with deprecated --dump-suffix. Use --dump-options only."
+            raise CommandError(msg)
+        self._warned_cli_dump_suffix = False
+        if self.dump_suffix is not None:
+            warnings.warn(
+                "--dump-suffix is deprecated and will be removed in a future release. Use --dump-options instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            self._warned_cli_dump_suffix = True
 
         self.database = options.get("database") or ""
 
@@ -133,9 +155,20 @@ class Command(BaseDbBackupCommand):
         """
         self.logger.info("Backing Up Database: %s", database["NAME"])
 
-        if self.dump_suffix is not None:
+        if self.dump_options is not None:
+            if isinstance(self.connector, BaseCommandDBConnector):
+                self.connector.dump_options = self.dump_options
+                self.connector.dump_suffix = ""
+            else:
+                self.logger.warning(
+                    "--dump-options is only supported by command-line connectors; ignoring for %s.",
+                    self.connector.__class__.__name__,
+                )
+        elif self.dump_suffix is not None:
             if isinstance(self.connector, BaseCommandDBConnector):
                 self.connector.dump_suffix = self.dump_suffix
+                if getattr(self, "_warned_cli_dump_suffix", False):
+                    self.connector._warned_deprecations.add("dump_suffix")
             else:
                 self.logger.warning(
                     "--dump-suffix is only supported by command-line connectors; ignoring for %s.",

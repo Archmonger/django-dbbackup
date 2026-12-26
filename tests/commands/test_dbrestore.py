@@ -4,6 +4,7 @@ Tests for dbrestore command.
 
 import io
 import shutil
+import warnings
 from io import BytesIO
 from shutil import copyfileobj
 from tempfile import mktemp
@@ -415,3 +416,160 @@ class DbrestoreCommandRestoreSuffixTest(TransactionTestCase):
         assert not hasattr(self.command.connector, "restore_suffix")
         mock_restore_dump.assert_called_once()
         assert any("--restore-suffix is only supported by command-line connectors" in msg for msg in logs.output)
+
+
+@patch("dbbackup.management.commands._base.input", return_value="y")
+class DbrestoreCommandRestoreOptionsTest(TransactionTestCase):
+    def setUp(self):
+        self.command = DbrestoreCommand()
+        self.command.stdout = DEV_NULL
+        HANDLED_FILES.clean()
+        HANDLED_FILES["written_files"].append((utils.filename_generate("default"), File(get_dump())))
+
+    def tearDown(self):
+        clean_gpg_keys()
+
+    def test_cli_parses_restore_options(self, *args):
+        parser = self.command.create_parser("manage.py", "dbrestore")
+        options = parser.parse_args(["--restore-options=--no-owner --no-privileges"])
+        assert options.restore_options == "--no-owner --no-privileges"
+
+    def test_restore_options_overrides_connector_setting_without_warnings(self, *args):
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {
+                    "default": {
+                        "CONNECTOR": "dbbackup.db.postgresql.PgDumpBinaryConnector",
+                        "RESTORE_OPTIONS": ["--from-settings"],
+                    }
+                },
+                clear=True,
+            ),
+            patch(
+                "dbbackup.db.postgresql.PgDumpBinaryConnector.run_command",
+                return_value=(BytesIO(), BytesIO()),
+            ) as mock_run_command,
+        ):
+            warnings.simplefilter("always")
+            self.command.handle(verbosity=1, interactive=False, restore_options="--no-privileges")
+
+        assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert isinstance(self.command.connector, PgDumpBinaryConnector)
+        assert self.command.connector.restore_options == "--no-privileges"
+        built_cmd = mock_run_command.call_args[0][0]
+        assert "--no-privileges" in built_cmd
+        assert "--from-settings" not in built_cmd
+
+    def test_restore_options_clears_legacy_restore_suffix_and_pg_options(self, *args):
+        with (
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {
+                    "default": {
+                        "CONNECTOR": "dbbackup.db.postgresql.PgDumpBinaryConnector",
+                        "RESTORE_SUFFIX": "--legacy-suffix",
+                        "PG_OPTIONS": "--legacy-pg",
+                    }
+                },
+                clear=True,
+            ),
+            patch(
+                "dbbackup.db.postgresql.PgDumpBinaryConnector.run_command",
+                return_value=(BytesIO(), BytesIO()),
+            ) as mock_run_command,
+        ):
+            self.command.handle(verbosity=1, interactive=False, restore_options="--no-owner")
+
+        built_cmd = mock_run_command.call_args[0][0]
+        assert "--no-owner" in built_cmd
+        assert "--legacy-suffix" not in built_cmd
+        assert "--legacy-pg" not in built_cmd
+
+    def test_omitted_restore_options_preserves_connector_setting(self, *args):
+        with (
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {
+                    "default": {
+                        "CONNECTOR": "dbbackup.db.postgresql.PgDumpBinaryConnector",
+                        "RESTORE_OPTIONS": ["--no-owner", "--no-privileges"],
+                    }
+                },
+                clear=True,
+            ),
+            patch(
+                "dbbackup.db.postgresql.PgDumpBinaryConnector.run_command",
+                return_value=(BytesIO(), BytesIO()),
+            ) as mock_run_command,
+        ):
+            self.command.handle(verbosity=1, interactive=False)
+
+        built_cmd = mock_run_command.call_args[0][0]
+        assert "--no-owner --no-privileges" in built_cmd
+
+    def test_empty_restore_options_clears_connector_setting(self, *args):
+        with (
+            patch.dict(
+                dbbackup_settings.CONNECTORS,
+                {
+                    "default": {
+                        "CONNECTOR": "dbbackup.db.postgresql.PgDumpBinaryConnector",
+                        "RESTORE_OPTIONS": "--from-settings",
+                    }
+                },
+                clear=True,
+            ),
+            patch(
+                "dbbackup.db.postgresql.PgDumpBinaryConnector.run_command",
+                return_value=(BytesIO(), BytesIO()),
+            ) as mock_run_command,
+        ):
+            self.command.handle(verbosity=1, interactive=False, restore_options="")
+
+        built_cmd = mock_run_command.call_args[0][0]
+        assert "--from-settings" not in built_cmd
+
+    def test_restore_options_warns_for_non_command_connector(self, *args):
+        with (
+            patch("dbbackup.db.sqlite.SqliteBackupConnector.restore_dump") as mock_restore_dump,
+            self.assertLogs("dbbackup.command", level="WARNING") as logs,
+        ):
+            self.command.handle(verbosity=1, interactive=False, restore_options="--no-privileges")
+
+        assert isinstance(self.command.connector, SqliteBackupConnector)
+        assert not hasattr(self.command.connector, "restore_options")
+        mock_restore_dump.assert_called_once()
+        assert any("--restore-options is only supported by command-line connectors" in msg for msg in logs.output)
+
+    def test_combining_restore_options_with_deprecated_flags_raises(self, *args):
+        with pytest.raises(CommandError, match="Cannot combine --restore-options"):
+            self.command.handle(verbosity=1, interactive=False, restore_options="--no-owner", restore_suffix="--quiet")
+        with pytest.raises(CommandError, match="Cannot combine --restore-options"):
+            self.command.handle(verbosity=1, interactive=False, restore_options="--no-owner", pg_options="--quiet")
+
+    def test_deprecated_cli_flags_emit_single_deprecation_warning(self, *args):
+        for kwargs, flag_name in (
+            ({"restore_suffix": "--no-privileges"}, "--restore-suffix"),
+            ({"pg_options": "--no-owner"}, "--pg-options"),
+        ):
+            with (
+                warnings.catch_warnings(record=True) as caught,
+                patch.dict(
+                    dbbackup_settings.CONNECTORS,
+                    {"default": {"CONNECTOR": "dbbackup.db.postgresql.PgDumpBinaryConnector"}},
+                    clear=True,
+                ),
+                patch(
+                    "dbbackup.db.postgresql.PgDumpBinaryConnector.run_command",
+                    return_value=(BytesIO(), BytesIO()),
+                ),
+            ):
+                warnings.simplefilter("always")
+                self.command.handle(verbosity=1, interactive=False, **kwargs)
+
+            dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+            assert len(dep_warnings) == 1
+            assert flag_name in str(dep_warnings[0].message)
+            assert "--restore-options" in str(dep_warnings[0].message)

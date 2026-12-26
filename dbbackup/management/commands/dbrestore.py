@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sys
+import warnings
 
 from django.conf import settings
 from django.core.management.base import CommandError
@@ -25,6 +26,7 @@ class Command(BaseDbBackupCommand):
     help = "Restore a database backup from storage, encrypted and/or compressed."
     content_type = "db"
     no_drop = False
+    restore_options = None
     pg_options = ""
     restore_suffix = None
     input_database_name = None
@@ -61,18 +63,26 @@ class Command(BaseDbBackupCommand):
             help="Don't clean (drop) the database. This only works with mongodb and postgresql.",
         ),
         make_option(
+            "--restore-options",
+            default=None,
+            help=(
+                "Additional options passed to the database restore command "
+                "(command-line connectors only; overrides DBBACKUP_CONNECTORS RESTORE_OPTIONS). "
+                "Use '=' for values starting with '-', e.g. --restore-options='--no-owner --no-privileges'."
+            ),
+        ),
+        make_option(
             "--pg-options",
             dest="pg_options",
             default="",
-            help="Additional pg_restore options, e.g. '--if-exists --no-owner'. Use quotes.",
+            help="Deprecated: use --restore-options instead. Additional pg_restore options.",
         ),
         make_option(
             "--restore-suffix",
             default=None,
             help=(
-                "Additional arguments appended to the database restore command "
-                "(command-line connectors only; overrides DBBACKUP_CONNECTORS RESTORE_SUFFIX). "
-                "Use '=' for values starting with '-', e.g. --restore-suffix='--no-privileges'."
+                "Deprecated: use --restore-options instead. "
+                "Additional suffix arguments appended to the database restore command."
             ),
         ),
     )
@@ -96,8 +106,33 @@ class Command(BaseDbBackupCommand):
             self.database_name, self.database = self._get_database(self.input_database_name)
             self.storage = get_storage()
             self.no_drop = options.get("no_drop")
+            self.restore_options = options.get("restore_options")
             self.pg_options = options.get("pg_options", "")
             self.restore_suffix = options.get("restore_suffix")
+            if self.restore_options is not None and (self.restore_suffix is not None or self.pg_options):
+                msg = (
+                    "Cannot combine --restore-options with deprecated --restore-suffix or --pg-options. "
+                    "Use --restore-options only."
+                )
+                raise CommandError(msg)
+            self._warned_cli_restore_suffix = False
+            self._warned_cli_pg_options = False
+            if self.restore_suffix is not None:
+                warnings.warn(
+                    "--restore-suffix is deprecated and will be removed in a future release. "
+                    "Use --restore-options instead.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+                self._warned_cli_restore_suffix = True
+            if self.pg_options:
+                warnings.warn(
+                    "--pg-options is deprecated and will be removed in a future release. "
+                    "Use --restore-options instead.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+                self._warned_cli_pg_options = True
             self.schemas = options.get("schema")
             self._restore_backup()
         except (RestoreError, StorageError) as err:
@@ -272,16 +307,32 @@ class Command(BaseDbBackupCommand):
         # silently discarded in favour of the option defaults.
         if self.no_drop:
             self.connector.drop = False
-        if self.pg_options:
-            self.connector.pg_options = self.pg_options
-        if self.restore_suffix is not None:
+        if self.restore_options is not None:
             if isinstance(self.connector, BaseCommandDBConnector):
-                self.connector.restore_suffix = self.restore_suffix
+                self.connector.restore_options = self.restore_options
+                self.connector.restore_suffix = ""
+                if hasattr(self.connector, "pg_options"):
+                    self.connector.pg_options = None
             else:
                 self.logger.warning(
-                    "--restore-suffix is only supported by command-line connectors; ignoring for %s.",
+                    "--restore-options is only supported by command-line connectors; ignoring for %s.",
                     self.connector.__class__.__name__,
                 )
+        else:
+            if self.pg_options:
+                self.connector.pg_options = self.pg_options
+                if getattr(self, "_warned_cli_pg_options", False) and hasattr(self.connector, "_warned_deprecations"):
+                    self.connector._warned_deprecations.add("pg_options")
+            if self.restore_suffix is not None:
+                if isinstance(self.connector, BaseCommandDBConnector):
+                    self.connector.restore_suffix = self.restore_suffix
+                    if getattr(self, "_warned_cli_restore_suffix", False):
+                        self.connector._warned_deprecations.add("restore_suffix")
+                else:
+                    self.logger.warning(
+                        "--restore-suffix is only supported by command-line connectors; ignoring for %s.",
+                        self.connector.__class__.__name__,
+                    )
         self.connector.restore_dump(input_file)
 
         # Send post_restore signal

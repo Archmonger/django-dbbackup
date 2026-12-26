@@ -1,6 +1,7 @@
 import os
 import shlex
 import sys
+import warnings
 from tempfile import SpooledTemporaryFile
 from unittest.mock import patch
 
@@ -153,6 +154,44 @@ class BaseDBConnectorTest(TestCase):
         assert connector.exclude == ["django_session", "temp_data"]
         assert connector.env == {"FOO": "bar", "BAZ": "qux"}
 
+    def test_dump_and_restore_options_lists_are_not_aliased(self):
+        """List DUMP_OPTIONS / RESTORE_OPTIONS must be copied per connector instance."""
+        options = {"DUMP_OPTIONS": ["--no-owner"], "RESTORE_OPTIONS": ["--no-privileges"]}
+        with patch.dict("dbbackup.settings.CONNECTORS", {"default": options}, clear=True):
+            connector = get_connector("default", connector_path="dbbackup.db.postgresql.PgDumpBinaryConnector")
+
+        connector.dump_options.append("--inserts")
+        connector.restore_options.append("--verbose")
+
+        assert options["DUMP_OPTIONS"] == ["--no-owner"]
+        assert options["RESTORE_OPTIONS"] == ["--no-privileges"]
+        assert connector.dump_options == ["--no-owner", "--inserts"]
+        assert connector.restore_options == ["--no-privileges", "--verbose"]
+
+    def test_deprecated_settings_emit_deprecation_warning_once(self):
+        for setting_name, replacement in (
+            ("DUMP_SUFFIX", "DUMP_OPTIONS"),
+            ("RESTORE_SUFFIX", "RESTORE_OPTIONS"),
+            ("PG_OPTIONS", "RESTORE_OPTIONS"),
+        ):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                connector = BaseCommandDBConnector(**{setting_name: "--no-owner"})
+                connector._warn_deprecated_setting(setting_name.lower())
+
+            dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+            assert len(dep_warnings) == 1
+            assert setting_name in str(dep_warnings[0].message)
+            assert replacement in str(dep_warnings[0].message)
+
+    def test_unified_options_emit_no_deprecation_warning(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            BaseCommandDBConnector(DUMP_OPTIONS=["--no-owner"], RESTORE_OPTIONS="--no-privileges")
+
+        dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert dep_warnings == []
+
 
 class BaseCommandDBConnectorTest(TestCase):
     def test_run_command(self):
@@ -275,3 +314,19 @@ class BaseCommandDBConnectorTest(TestCase):
         os.environ["BAR"] = "foo"
         stdout, _stderr = connector.run_command("env")
         assert b"bar=foo\n" not in stdout.read()
+
+    def test_normalize_and_format_options(self):
+        assert BaseCommandDBConnector._normalize_options(None) == []
+        assert BaseCommandDBConnector._normalize_options("") == []
+        assert BaseCommandDBConnector._normalize_options("--no-owner --role='my role'") == [
+            "--no-owner",
+            "--role=my role",
+        ]
+        assert BaseCommandDBConnector._normalize_options(["--no-owner", "--role=my role"]) == [
+            "--no-owner",
+            "--role=my role",
+        ]
+        assert BaseCommandDBConnector._normalize_options(("--a", "", "--b")) == ["--a", "--b"]
+
+        formatted = BaseCommandDBConnector._format_options(["--no-owner", "--role=my role"])
+        assert _split_command(formatted) == ["--no-owner", "--role=my role"]
