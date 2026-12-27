@@ -1,6 +1,11 @@
+import inspect
+import json
+import tempfile
 from unittest.mock import patch
 
 import pytest
+from django.core.files.base import ContentFile
+from django.core.files.storage import FileSystemStorage
 from django.test import TestCase, override_settings
 
 from dbbackup import utils
@@ -362,3 +367,303 @@ class StorageEdgeCasesTest(TestCase):
             storage.get_older_backup()
 
         assert "There's no backup file available" in str(context)
+
+
+class StorageExplicitOptionsTest(TestCase):
+    """Explicit options take precedence over settings.STORAGE_OPTIONS instead of being overwritten."""
+
+    @patch("dbbackup.settings.STORAGE", DEFAULT_STORAGE_PATH)
+    @patch("dbbackup.settings.STORAGE_OPTIONS", {"location": "settings-dir"})
+    def test_get_storage_explicit_options_win(self, *args):
+        storage = get_storage(options={"location": "explicit-dir"})
+        assert storage.storage.location == FileSystemStorage(location="explicit-dir").location
+
+    @patch("dbbackup.settings.STORAGE", DEFAULT_STORAGE_PATH)
+    @patch("dbbackup.settings.STORAGE_OPTIONS", {"location": "settings-dir"})
+    def test_direct_options_win(self, *args):
+        storage = Storage(location="explicit-dir")
+        assert storage.storage.location == FileSystemStorage(location="explicit-dir").location
+
+    @patch("dbbackup.settings.STORAGE", "tests.utils.FakeStorage")
+    @patch("dbbackup.settings.STORAGE_OPTIONS", {"bucket_name": "prod-s3-bucket"})
+    def test_settings_options_not_leaked_into_other_backend(self, *args):
+        storage = get_storage(path=DEFAULT_STORAGE_PATH, options={"location": "explicit-dir"})
+        assert isinstance(storage.storage, FileSystemStorage)
+
+    @patch("dbbackup.settings.STORAGE", DEFAULT_STORAGE_PATH)
+    @patch("dbbackup.settings.STORAGE_OPTIONS", {"location": "settings-dir"})
+    def test_settings_options_still_used_without_explicit_options(self, *args):
+        storage = get_storage()
+        assert storage.storage.location == FileSystemStorage(location="settings-dir").location
+
+
+class StorageInvalidDateFileTest(TestCase):
+    """Files whose names only resemble a date are not backups and must not break storage operations."""
+
+    def test_invalid_date_file_ignored(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = Storage(DEFAULT_STORAGE_PATH, location=tmpdir)
+            storage.write_file(ContentFile(b"valid1"), "default-host-2026-01-01-120000.psql")
+            storage.write_file(ContentFile(b"valid2"), "default-host-2026-01-02-120000.psql")
+            storage.write_file(ContentFile(b"log"), "export-2026-99-99-999999.log")
+
+            assert sorted(storage.list_backups()) == [
+                "default-host-2026-01-01-120000.psql",
+                "default-host-2026-01-02-120000.psql",
+            ]
+            assert storage.get_latest_backup() == "default-host-2026-01-02-120000.psql"
+            assert storage.get_older_backup() == "default-host-2026-01-01-120000.psql"
+
+            storage.clean_old_backups(keep_number=1)
+            assert sorted(storage.list_directory()) == [
+                "default-host-2026-01-02-120000.psql",
+                "export-2026-99-99-999999.log",
+            ]
+
+
+class StorageNameComponentFilterTest(TestCase):
+    """database/servername filters match whole filename components, not substrings."""
+
+    def setUp(self):
+        HANDLED_FILES.clean()
+        self.storage = get_storage()
+        HANDLED_FILES["written_files"] = [
+            (name, None)
+            for name in [
+                "app-host-2026-01-03-120000.psql",
+                "app_analytics-host-2026-01-01-120000.psql",
+                "app_analytics-host-2026-01-04-120000.psql",
+                "billing-web1-2026-01-03-120000.psql",
+                "billing-web10-2026-01-01-120000.psql",
+            ]
+        ]
+
+    def tearDown(self):
+        HANDLED_FILES.clean()
+
+    def test_database_filter_is_component_exact(self):
+        with patch.dict("django.conf.settings.DATABASES", {"app": {}, "app_analytics": {}}, clear=True):
+            assert self.storage.list_backups(content_type="db", database="app") == ["app-host-2026-01-03-120000.psql"]
+
+    def test_servername_filter_is_component_exact(self):
+        assert self.storage.list_backups(content_type="db", servername="web1") == [
+            "billing-web1-2026-01-03-120000.psql"
+        ]
+
+    def test_servername_filter_supports_custom_template_positions(self):
+        HANDLED_FILES["written_files"] = [
+            ("app-2026-01-01-120000-web1.psql", None),
+            ("app-2026-01-01-120000-web10.psql", None),
+            ("app-2026-01-01-120000-other.psql", None),
+        ]
+        with (
+            patch("dbbackup.settings.FILENAME_TEMPLATE", "{databasename}-{datetime}-{servername}.{extension}"),
+            patch.dict("django.conf.settings.DATABASES", {"app": {}}, clear=True),
+        ):
+            assert self.storage.list_backups(content_type="db", database="app", servername="web1") == [
+                "app-2026-01-01-120000-web1.psql"
+            ]
+
+    def test_media_servername_filter_supports_custom_template_positions(self):
+        HANDLED_FILES["written_files"] = [
+            ("2026-01-01-120000-web1.tar", None),
+            ("2026-01-01-120000-web10.tar", None),
+            ("2026-01-01-120000-other.tar", None),
+        ]
+        with patch("dbbackup.settings.MEDIA_FILENAME_TEMPLATE", "{datetime}-{servername}.{extension}"):
+            assert self.storage.list_backups(content_type="media", servername="web1") == ["2026-01-01-120000-web1.tar"]
+
+    def test_servername_filter_custom_template_without_database_filter(self):
+        HANDLED_FILES["written_files"] = [
+            ("app-2026-01-01-120000-web1.psql", None),
+            ("app-2026-01-01-120000-web10.psql", None),
+            ("billing-2026-01-01-120000-web1.psql", None),
+        ]
+        with patch("dbbackup.settings.FILENAME_TEMPLATE", "{databasename}-{datetime}-{servername}.{extension}"):
+            assert self.storage.list_backups(content_type="db", servername="web1") == [
+                "app-2026-01-01-120000-web1.psql",
+                "billing-2026-01-01-120000-web1.psql",
+            ]
+
+    def test_partial_database_filter_works_with_servername(self):
+        HANDLED_FILES["written_files"] = [
+            ("app_prod-web1-2026-01-01-120000.psql", None),
+            ("app_prod-web2-2026-01-01-120000.psql", None),
+            ("app_prod-web10-2026-01-01-120000.psql", None),
+        ]
+        with patch.dict("django.conf.settings.DATABASES", {"app_prod": {}}, clear=True):
+            assert self.storage.list_backups(database="app", servername="web1") == [
+                "app_prod-web1-2026-01-01-120000.psql"
+            ]
+
+    def test_backup_filename_parts_splits_around_rightmost_valid_date(self):
+        assert Storage._backup_filename_parts("snap-2026-01-01-120000-web1-2026-01-01-120000.psql") == (
+            "snap-2026-01-01-120000-web1",
+            ".psql",
+        )
+        with patch("dbbackup.settings.DATE_FORMAT", "%Y-%m-%d-%I%M%S%p"):
+            assert Storage._backup_filename_parts("bad-9999-99-99-999999am-web1-2026-01-01-093000am.psql") == (
+                "bad-9999-99-99-999999am-web1",
+                ".psql",
+            )
+
+    def test_custom_template_post_date_dotted_servername_not_misclassified(self):
+        HANDLED_FILES["written_files"] = [
+            ("default-2026-01-01-120000-web.tar.internal.psql", None),
+            ("default-2026-01-01-120000-web.gpg.internal.psql", None),
+            ("default-2026-01-01-120000-web.gz.internal.psql.gpg", None),
+            ("2026-01-01-120000-web.gpg.internal.tar.gz", None),
+        ]
+        with patch("dbbackup.settings.FILENAME_TEMPLATE", "{databasename}-{datetime}-{servername}.{extension}"):
+            assert self.storage.list_backups(content_type="db") == [
+                "default-2026-01-01-120000-web.tar.internal.psql",
+                "default-2026-01-01-120000-web.gpg.internal.psql",
+                "default-2026-01-01-120000-web.gz.internal.psql.gpg",
+            ]
+            assert self.storage.list_backups(content_type="media") == ["2026-01-01-120000-web.gpg.internal.tar.gz"]
+            assert self.storage.list_backups(encrypted=True) == ["default-2026-01-01-120000-web.gz.internal.psql.gpg"]
+            assert self.storage.list_backups(compressed=True) == ["2026-01-01-120000-web.gpg.internal.tar.gz"]
+        assert Storage._extension_tokens("-no-dots") == []
+
+    def test_clean_does_not_delete_other_database_backup(self):
+        with patch.dict("django.conf.settings.DATABASES", {"app": {}, "app_analytics": {}}, clear=True):
+            self.storage.clean_old_backups(content_type="db", database="app", keep_number=1)
+        assert HANDLED_FILES["deleted_files"] == []
+
+    def test_clean_does_not_delete_other_server_backup(self):
+        self.storage.clean_old_backups(content_type="db", servername="web1", keep_number=1)
+        assert HANDLED_FILES["deleted_files"] == []
+
+
+class StorageExtensionFilterTest(TestCase):
+    """Compression/encryption/content-type filters look at the real extension, not substrings."""
+
+    def setUp(self):
+        HANDLED_FILES.clean()
+        self.storage = get_storage()
+        self.tar_host = utils.filename_generate("psql", database_name="default", servername="web.target.internal")
+        self.gz_host = utils.filename_generate("psql", database_name="default", servername="db.gz.example.com")
+        self.gpg_host = utils.filename_generate("psql", database_name="default", servername="node.gpg.internal")
+        HANDLED_FILES["written_files"] = [(name, None) for name in (self.tar_host, self.gz_host, self.gpg_host)]
+
+    def tearDown(self):
+        HANDLED_FILES.clean()
+
+    def test_tar_in_hostname_is_not_media(self):
+        assert self.storage.list_backups(content_type="db", servername="web.target.internal") == [self.tar_host]
+        assert self.storage.list_backups(content_type="media", servername="web.target.internal") == []
+        assert self.storage.get_latest_backup(content_type="db", servername="web.target.internal") == self.tar_host
+
+    def test_gz_in_hostname_is_not_compressed(self):
+        assert self.storage.list_backups(compressed=False, servername="db.gz.example.com") == [self.gz_host]
+        assert self.storage.list_backups(compressed=True, servername="db.gz.example.com") == []
+
+    def test_gpg_in_hostname_is_not_encrypted(self):
+        assert self.storage.list_backups(encrypted=False, servername="node.gpg.internal") == [self.gpg_host]
+        assert self.storage.list_backups(encrypted=True, servername="node.gpg.internal") == []
+
+    def test_media_cleanup_keeps_db_backups(self):
+        self.storage.clean_old_backups(content_type="media", keep_number=0)
+        assert HANDLED_FILES["deleted_files"] == []
+
+    def test_multi_extension_file_still_classifies(self):
+        name = utils.filename_generate("db.gz.gpg", "foodb", "fooserver")
+        HANDLED_FILES["written_files"].append((name, None))
+        assert self.storage.list_backups(encrypted=True, compressed=True) == [name]
+        assert self.storage.list_backups(encrypted=True, compressed=False) == []
+        assert self.storage.list_backups(content_type="db") == [self.tar_host, self.gz_host, self.gpg_host, name]
+
+
+class StorageCleanupKeepNumberTest(TestCase):
+    """clean_old_backups default keep number must not use the media limit for database backups."""
+
+    def setUp(self):
+        HANDLED_FILES.clean()
+        self.storage = get_storage()
+
+    def tearDown(self):
+        HANDLED_FILES.clean()
+
+    @patch("dbbackup.settings.CLEANUP_KEEP", 5)
+    @patch("dbbackup.settings.CLEANUP_KEEP_MEDIA", 1)
+    def test_default_content_type_uses_cleanup_keep(self):
+        HANDLED_FILES["written_files"] = [(f"foodb-host-2026-01-0{day}-120000.psql", None) for day in range(1, 6)]
+        self.storage.clean_old_backups(database="foodb")
+        assert HANDLED_FILES["deleted_files"] == []
+
+    @patch("dbbackup.settings.CLEANUP_KEEP", 10)
+    @patch("dbbackup.settings.CLEANUP_KEEP_MEDIA", 1)
+    def test_media_content_type_uses_cleanup_keep_media(self):
+        HANDLED_FILES["written_files"] = [(f"host-2026-01-0{day}-120000.tar", None) for day in range(1, 6)]
+        self.storage.clean_old_backups(content_type="media")
+        assert len(HANDLED_FILES["deleted_files"]) == 4
+
+
+class LeadingSlashLocationFakeStorage(FakeStorage):
+    """A backend whose location and listdir entries carry a leading slash (e.g. FTP/SFTP-style)."""
+
+    location = "/dev"
+
+    def listdir(self, path):
+        return ([], [f"{self.location}/{f[0]}" for f in HANDLED_FILES["written_files"]])
+
+
+class StorageLeadingSlashLocationTest(TestCase):
+    def test_leading_slash_location_prefix_is_stripped(self):
+        HANDLED_FILES.clean()
+        backup_name = utils.filename_generate("db", "foodb")
+        HANDLED_FILES["written_files"] = [(backup_name, None)]
+        storage = Storage("tests.utils.FakeStorage")
+        storage.storage = LeadingSlashLocationFakeStorage()
+
+        assert storage.list_directory() == [backup_name]
+        assert storage.list_backups() == [backup_name]
+
+
+class StorageWriteFileTest(TestCase):
+    @staticmethod
+    def _backend_supports_overwrite(storage):
+        """Whether the backend was constructed with overwrite semantics.
+
+        Mirrors ``Storage._backend_init_options``: ``allow_overwrite`` is only
+        injected when the storage class accepts it (Django's FileSystemStorage
+        since 6.0).
+        """
+        try:
+            parameters = inspect.signature(type(storage.storage).__init__).parameters
+        except (TypeError, ValueError):  # pragma: no cover
+            return False
+        return "allow_overwrite" in parameters
+
+    def test_write_file_returns_saved_name_and_keeps_metadata_paired(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = Storage(DEFAULT_STORAGE_PATH, location=tmpdir)
+            target_name = "default-host-2026-01-01-120000.psql"
+            meta = lambda: ContentFile(json.dumps({"engine": "sqlite3"}).encode())
+
+            first = storage.write_file(ContentFile(b"dump1"), target_name)
+            storage.write_file(meta(), f"{first}.metadata")
+            second = storage.write_file(ContentFile(b"dump2"), target_name)
+            storage.write_file(meta(), f"{second}.metadata")
+
+            # write_file returns the name the file was actually saved under so
+            # callers can pair "<name>.metadata" sidecars with the real backup
+            # (regression: it used to discard the name entirely).
+            assert first == target_name
+            assert second in storage.list_directory()
+            assert f"{second}.metadata" in storage.list_directory()
+
+            if self._backend_supports_overwrite(storage):
+                # Backends with overwrite semantics keep the deterministic
+                # name on a same-name re-backup instead of renaming it, so the
+                # sidecar stays paired and cleanup removes both files.
+                assert second == target_name
+                assert sorted(storage.list_directory()) == [target_name, f"{target_name}.metadata"]
+                assert storage.list_backups() == [target_name]
+
+                storage.clean_old_backups(keep_number=0)
+                assert storage.list_directory() == []
+            else:
+                # Older Django renames the colliding save instead; the
+                # returned name still reflects what was actually written.
+                assert second != target_name

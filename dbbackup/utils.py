@@ -8,7 +8,9 @@ import copy
 import gzip
 import json
 import logging
+import ntpath
 import os
+import posixpath
 import re
 import sys
 import tempfile
@@ -18,11 +20,12 @@ from datetime import datetime
 from functools import wraps
 from getpass import getpass
 from importlib import import_module
-from shutil import copyfileobj
+from shutil import copyfileobj, rmtree
 
 import django
 from django.core.exceptions import ImproperlyConfigured
 from django.core.mail import EmailMultiAlternatives
+from django.core.management.base import CommandError
 from django.db import connection
 from django.http import HttpRequest
 from django.utils import timezone
@@ -95,8 +98,11 @@ def handle_size(filehandle):
     if hasattr(filehandle, "size"):
         return bytes_to_str(filehandle.size)
 
+    position = filehandle.tell()
     filehandle.seek(0, 2)
-    return bytes_to_str(filehandle.tell())
+    size = filehandle.tell()
+    filehandle.seek(position)
+    return bytes_to_str(size)
 
 
 def _get_admin_addresses(admins):
@@ -169,7 +175,7 @@ def email_uncaught_exception(func):
     @wraps(func)
     def wrapper(*args, **kwargs):
         try:
-            func(*args, **kwargs)
+            return func(*args, **kwargs)
         except Exception:
             logger = logging.getLogger("dbbackup")
             exc_type, exc_value, tb = sys.exc_info()
@@ -199,8 +205,9 @@ def create_spooled_temporary_file(filepath=None, fileobj=None):
     """
     spooled_file = tempfile.SpooledTemporaryFile(max_size=settings.TMP_FILE_MAX_SIZE, dir=settings.TMP_DIR)
     if filepath:
-        fileobj = open(filepath, "r+b")
-    if fileobj is not None:
+        with open(filepath, "rb") as fd:
+            copyfileobj(fd, spooled_file, settings.TMP_FILE_READ_SIZE)
+    elif fileobj is not None:
         fileobj.seek(0)
         copyfileobj(fileobj, spooled_file, settings.TMP_FILE_READ_SIZE)
     return spooled_file
@@ -234,8 +241,22 @@ def encrypt_file(inputfile, filename):  # sourcery skip: extract-method
     tempdir = tempfile.mkdtemp(dir=settings.TMP_DIR)
     try:
         filename = f"{filename}.gpg"
-        filepath = os.path.join(tempdir, filename)
-        if "b" not in inputfile.mode:
+        # Contain the GPG output inside the temporary directory: strip absolute
+        # paths, Windows drive/UNC prefixes (including drive-relative paths
+        # like ``D:file``), and ``..`` traversal, and create documented
+        # hierarchical subdirectories (e.g. '2026/05/') when missing. Return
+        # POSIX-style forward slashes so object-storage keys stay consistent
+        # across platforms.
+        drive, tail = ntpath.splitdrive(filename)
+        posix_tail = posixpath.normpath(tail.replace("\\", "/"))
+        if drive or posixpath.isabs(posix_tail) or posix_tail in (".", "..") or posix_tail.split("/")[0] == "..":
+            storage_name = posixpath.basename(posix_tail)
+        else:
+            storage_name = posix_tail
+        filepath = os.path.join(tempdir, *storage_name.split("/"))
+        os.makedirs(os.path.dirname(filepath), exist_ok=True)
+        mode = getattr(inputfile, "mode", "rb")
+        if "b" not in mode:
             msg = "Input file must be opened in binary mode."
             raise ValueError(msg)
         try:
@@ -246,12 +267,12 @@ def encrypt_file(inputfile, filename):  # sourcery skip: extract-method
             if not result:
                 msg = f"Encryption failed; status: {result.status}"
                 raise EncryptionError(msg)
-            return create_spooled_temporary_file(filepath), filename
+            return create_spooled_temporary_file(filepath), storage_name
         finally:
-            if os.path.exists(filepath):
+            if os.path.isfile(filepath):
                 os.remove(filepath)
     finally:
-        os.rmdir(tempdir)
+        rmtree(tempdir, ignore_errors=True)
 
 
 def unencrypt_file(inputfile, filename, passphrase=None):
@@ -279,7 +300,8 @@ def unencrypt_file(inputfile, filename, passphrase=None):
 
     temp_dir = tempfile.mkdtemp(dir=settings.TMP_DIR)
     try:
-        new_basename = os.path.basename(filename).replace(".gpg", "")
+        new_basename = os.path.basename(filename)
+        new_basename = new_basename.removesuffix(".gpg")
         temp_filename = os.path.join(temp_dir, new_basename)
         try:
             inputfile.seek(0)
@@ -294,7 +316,7 @@ def unencrypt_file(inputfile, filename, passphrase=None):
                 raise DecryptionError(msg)
             outputfile = create_spooled_temporary_file(temp_filename)
         finally:
-            if os.path.exists(temp_filename):
+            if os.path.isfile(temp_filename):
                 os.remove(temp_filename)
     finally:
         os.rmdir(temp_dir)
@@ -344,7 +366,8 @@ def uncompress_file(inputfile, filename):
         outputfile = create_spooled_temporary_file(fileobj=zipfile)
     finally:
         zipfile.close()
-    new_basename = os.path.basename(filename).replace(".gz", "")
+    new_basename = os.path.basename(filename)
+    new_basename = new_basename.removesuffix(".gz")
     return outputfile, new_basename
 
 
@@ -377,9 +400,10 @@ PATTERN_MATCHNG = (
     ("%m", r"\d{2}"),
     ("%y", r"\d{2}"),
     ("%Y", r"\d{4}"),
+    ("%G", r"\d{4}"),
     ("%H", r"\d{2}"),
     ("%I", r"\d{2}"),
-    # ('%p', r'(?AM|PM|am|pm)'),
+    ("%p", r"(?:AM|PM|am|pm)"),
     ("%M", r"\d{2}"),
     ("%S", r"\d{2}"),
     ("%f", r"\d{6}"),
@@ -388,10 +412,12 @@ PATTERN_MATCHNG = (
     ("%j", r"\d{3}"),
     ("%U", r"\d{2}"),
     ("%W", r"\d{2}"),
+    ("%V", r"\d{2}"),
+    ("%u", r"\d"),
     # ('%c', r'[A-Z][a-z]+ [A-Z][a-z]{2} \d{2} \d{2}:\d{2}:\d{2} \d{4}'),
     # ('%x', r'd{2}/d{2}/d{4}'),
     # ('%X', r'd{2}:d{2}:d{2}'),
-    # ('%%', r'%'),
+    # ('%%', ...) is handled natively by datefmt_to_regex() as a literal '%'
 )
 
 
@@ -399,16 +425,39 @@ def datefmt_to_regex(datefmt):
     """
     Convert a strftime format string to a regex.
 
+    Literal text is escaped so regex metacharacters in the format (e.g. ``.``
+    or ``[``) match themselves, ``%%`` becomes a literal percent sign, known
+    directives are replaced by their matching pattern, and unknown directives
+    are kept literal for backwards compatibility.
+
     :param datefmt: strftime format string
     :type datefmt: ``str``
 
     :returns: Equivalent regex
     :rtype: ``re.compite``
     """
-    new_string = datefmt
-    for pat, reg in PATTERN_MATCHNG:
-        new_string = new_string.replace(pat, reg)
-    return re.compile(f"({new_string})")
+    patterns = dict(PATTERN_MATCHNG)
+    parts = []
+    index = 0
+    length = len(datefmt)
+    while index < length:
+        if datefmt[index] != "%":
+            end = datefmt.find("%", index)
+            end = length if end == -1 else end
+            parts.append(re.escape(datefmt[index:end]))
+            index = end
+            continue
+        directive = datefmt[index : index + 2]
+        if directive == "%%":
+            parts.append("%")
+        elif directive in patterns:
+            parts.append(patterns[directive])
+        else:
+            # Unknown directive (or a trailing '%'): match it literally.
+            parts.append(re.escape(directive))
+        index += len(directive)
+    joined = "".join(parts)
+    return re.compile(f"({joined})")
 
 
 def filename_to_datestring(filename, datefmt=None):
@@ -428,6 +477,19 @@ def filename_to_datestring(filename, datefmt=None):
     return search.groups()[0] if search else None
 
 
+def _find_date_match(filename, datefmt=None):
+    """Return ``(datetime, match)`` for the rightmost valid date token in ``filename``."""
+    datefmt = datefmt or settings.DATE_FORMAT
+    regex = datefmt_to_regex(datefmt)
+    matches = list(regex.finditer(filename))
+    for match in reversed(matches):
+        try:
+            return datetime.strptime(match.group(1), datefmt), match
+        except ValueError:
+            continue
+    return None
+
+
 def filename_to_date(filename, datefmt=None):
     """
     Return a datetime from a file name.
@@ -436,18 +498,24 @@ def filename_to_date(filename, datefmt=None):
                     if is ``None``
     :type datefmt: ``str`` or ``NoneType``
 
-    :returns: Date guessed or nothing if no date found
+    :returns: Date guessed or nothing if no valid date found
     :rtype: ``datetime.datetime`` or ``NoneType``
     """
-    datefmt = datefmt or settings.DATE_FORMAT
-    datestring = filename_to_datestring(filename, datefmt)
-    return None if datestring is None else datetime.strptime(datestring, datefmt)
+    found = _find_date_match(filename, datefmt)
+    return None if found is None else found[0]
 
 
-def normalize_database_name(database_name: str) -> str:
+def normalize_database_name(database_name: str | os.PathLike[str]) -> str:
     """Normalize a database name the same way :func:`filename_generate` does."""
+    if database_name:
+        # Accept pathlib.Path (Django 3.1+ uses it for SQLite database NAME).
+        database_name = os.fspath(database_name)
+    # Treat both POSIX and Windows separators as path separators regardless
+    # of the host OS (e.g. a Windows path in settings on a Linux host, or
+    # PureWindowsPath).
+    database_name = database_name.replace("\\", "/")
     if "/" in database_name:
-        database_name = os.path.basename(database_name)
+        database_name = database_name.rsplit("/", 1)[-1]
     if "." in database_name:
         database_name = database_name.split(".")[0]
     return database_name
@@ -507,17 +575,65 @@ def database_filename_regex(database_name: str, servername: str | None = None) -
     :param servername: Name of the server that created the backup (empty string matches an empty
                        hostname; ``None`` matches any non-empty server name)
     """
+    return filename_template_regex(
+        settings.FILENAME_TEMPLATE,
+        database_name=database_name,
+        servername=servername,
+        content_type="db",
+    )
+
+
+def filename_template_regex(
+    template: str,
+    database_name: str | None = None,
+    servername: str | None = None,
+    content_type: str = "db",
+) -> re.Pattern[str]:
+    """
+    Compile a regex matching filenames generated from a filename template.
+
+    ``None`` parameters are wildcards for the corresponding template field.
+    ``database_name`` is normalized symmetrically with :func:`filename_generate`.
+    """
     date_pattern = REG_FILENAME_CLEAN.sub("-", datefmt_to_regex(settings.DATE_FORMAT).pattern)
     params = {
         "servername": "\0" if servername is None else servername,
         "datetime": "\x01",
-        "databasename": normalize_database_name(database_name),
+        "databasename": "\0" if database_name is None else normalize_database_name(database_name),
         "extension": "\0",
-        "content_type": "db",
+        "content_type": content_type,
     }
-    rendered = settings.FILENAME_TEMPLATE.format(**params)
+    rendered = template.format(**params)
     rendered = REG_FILENAME_CLEAN.sub("-", rendered).removeprefix("-")
-    parts = [".+".join(map(re.escape, chunk.split("\0"))) for chunk in rendered.split("\x01")]
+
+    def chunk_regex(chunk, at_start):
+        pieces = chunk.split("\0")
+        adjusted = list(pieces)
+        wildcards = []
+        for index in range(len(pieces) - 1):
+            left = adjusted[index]
+            right = adjusted[index + 1]
+            if left.endswith("-") and right.startswith("-"):
+                # An empty wildcard between two hyphens is collapsed to one
+                # hyphen by filename_generate(); accept both forms while
+                # keeping the component boundaries intact.
+                adjusted[index + 1] = right[1:]
+                wildcards.append("(?:.*-)?")
+            elif at_start and index == 0 and not left and right.startswith("-"):
+                # An empty leading field causes the leading separator to be
+                # stripped by removeprefix("-") in filename_generate().
+                adjusted[index + 1] = right[1:]
+                wildcards.append("(?:.*-)?")
+            else:
+                wildcards.append(".*")
+        parts = []
+        for index, piece in enumerate(adjusted):
+            parts.append(re.escape(piece))
+            if index < len(wildcards):
+                parts.append(wildcards[index])
+        return "".join(parts)
+
+    parts = [chunk_regex(chunk, index == 0) for index, chunk in enumerate(rendered.split("\x01"))]
     return re.compile(date_pattern.join(parts))
 
 
@@ -564,7 +680,7 @@ def get_user_metadata(metadata: dict | None = None) -> dict:
             user_metadata = setter_function(copy.deepcopy(metadata))
         except Exception:
             logger = logging.getLogger("dbbackup")
-            logger.exception("Error loading custom metadata: %s")
+            logger.exception("Error loading custom metadata")
 
         if user_metadata is None:
             user_metadata = {}
@@ -599,6 +715,10 @@ def validate_user_metadata(metadata) -> bool | None:
         try:
             # We pass a copy to avoid side effects
             user_metadata = validator_function(copy.deepcopy(metadata))
+        except CommandError:
+            # Custom validators raise CommandError for user-facing feedback
+            # (see docs); propagate it untouched instead of masking it.
+            raise
         except Exception as e:
             msg = f"Error during custom metadata validation: {e}"
             raise ValueError(msg) from e

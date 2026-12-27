@@ -1,4 +1,5 @@
 from io import BytesIO
+from shlex import split as shlex_split
 from unittest.mock import patch
 
 from django.test import TestCase
@@ -42,6 +43,73 @@ class MongoDumpConnectorTest(TestCase):
         connector.settings["PASSWORD"] = "foo"
         connector.create_dump()
         assert " --password foo" in mock_dump_cmd.call_args[0][0]
+
+    @staticmethod
+    def _token_after(argv, flag):
+        return argv[argv.index(flag) + 1] if flag in argv else None
+
+    def test_create_dump_seed_list_host_is_not_corrupted(self, mock_dump_cmd):
+        """Appending the default port to a replica-set seed list whose members
+        already carry ports produces an invalid seed list."""
+        connector = MongoDumpConnector()
+        connector.settings["HOST"] = "rs0/h1:27017,h2:27017"
+        connector.create_dump()
+
+        argv = shlex_split(mock_dump_cmd.call_args[0][0])
+        host = self._token_after(argv, "--host")
+        bad_members = [m for m in (host or "").split(",") if m.count(":") > 1]
+        assert not bad_members, f"seed list corrupted: --host {host!r} (bad members: {bad_members})"
+
+    def test_create_dump_bare_and_bracketed_ipv6_hosts(self, mock_dump_cmd):
+        connector = MongoDumpConnector()
+        connector.settings["HOST"] = "::1"
+        connector.settings["PORT"] = 27018
+        connector.create_dump()
+        argv = shlex_split(mock_dump_cmd.call_args[0][0])
+        assert self._token_after(argv, "--host") == "[::1]:27018"
+
+        connector.settings["HOST"] = "2001:db8::1"
+        connector.settings.pop("PORT", None)
+        connector.create_dump()
+        argv = shlex_split(mock_dump_cmd.call_args[0][0])
+        assert self._token_after(argv, "--host") == "[2001:db8::1]:27017"
+
+        connector.settings["HOST"] = "[::1]:27019"
+        connector.settings["PORT"] = 27018
+        connector.create_dump()
+        argv = shlex_split(mock_dump_cmd.call_args[0][0])
+        assert self._token_after(argv, "--host") == "[::1]:27019"
+
+    def test_create_dump_quotes_name_user_auth_source_and_exclude(self, mock_dump_cmd):
+        """NAME, USER, AUTH_SOURCE and excludeCollection values must each reach
+        mongodump as a single argument."""
+        connector = MongoDumpConnector()
+        connector.settings["NAME"] = "my db"
+        connector.settings["USER"] = "bob --eval"
+        connector.settings["AUTH_SOURCE"] = "my auth"
+        connector.exclude = ("my coll",)
+        connector.create_dump()
+
+        argv = shlex_split(mock_dump_cmd.call_args[0][0])
+        assert self._token_after(argv, "--db") == "my db"
+        assert "--eval" not in argv, f"USER injected option: {argv}"
+        assert self._token_after(argv, "--authenticationDatabase") == "my auth"
+        assert self._token_after(argv, "--excludeCollection") == "my coll"
+
+    @patch(
+        "dbbackup.db.mongodb.MongoDumpConnector.run_command",
+        return_value=(BytesIO(), BytesIO()),
+    )
+    def test_restore_dump_quotes_user_and_seed_list(self, mock_dump_cmd, mock_restore_cmd):
+        connector = MongoDumpConnector()
+        connector.settings["HOST"] = "rs0/h1:27017,h2:27017"
+        connector.settings["USER"] = "bob --eval"
+        connector.restore_dump(BytesIO(b"dump"))
+
+        argv = shlex_split(mock_restore_cmd.call_args[0][0])
+        host = self._token_after(argv, "--host")
+        assert all(m.count(":") <= 1 for m in (host or "").split(",")), f"seed list corrupted: {host!r}"
+        assert "--eval" not in argv
 
     @patch(
         "dbbackup.db.mongodb.MongoDumpConnector.run_command",

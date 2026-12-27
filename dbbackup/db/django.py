@@ -109,6 +109,8 @@ class DjangoConnector(BaseDBConnector):
                 dump_kwargs["exclude"] = exclude_list
 
         # Run dumpdata command - this streams directly to the text file
+        # Dump the database this connector is bound to, not always "default".
+        dump_kwargs["database"] = self.database_name
         call_command("dumpdata", *dump_args, **dump_kwargs)
 
         # Reset file position to beginning for reading
@@ -122,24 +124,36 @@ class DjangoConnector(BaseDBConnector):
         Args:
             dump: File-like object containing JSON fixture data
         """
-        # Create a temporary file for loaddata to read from
-        with tempfile.NamedTemporaryFile(mode="w+t", suffix=".json", encoding="utf-8", delete=False) as temp_file:
+        # Create a temporary file for loaddata to read from. delete=False plus an
+        # explicit try/finally is required so the file survives until loaddata has
+        # read it AND is removed even when copying or loaddata raises.
+        temp_file = tempfile.NamedTemporaryFile(mode="w+t", suffix=".json", encoding="utf-8", delete=False)
+        temp_file_path = temp_file.name
+        try:
             # Stream copy dump content to temporary file to avoid loading everything into memory
             dump.seek(0)
-            # Use chunked reading for memory efficiency
+            # Use chunked reading for memory efficiency. An incremental decoder
+            # buffers partial multi-byte UTF-8 sequences across chunk boundaries
+            # so a character straddling the 8192-byte boundary does not crash.
+            decoder = codecs.getincrementaldecoder("utf-8")()
             while True:
                 chunk = dump.read(8192)  # 8KB chunks
                 if not chunk:
                     break
                 if isinstance(chunk, bytes):
-                    chunk = chunk.decode("utf-8")
+                    chunk = decoder.decode(chunk)
                 temp_file.write(chunk)
-            temp_file_path = temp_file.name
+            # Flush any bytes the decoder still holds (raises on truncated input).
+            temp_file.write(decoder.decode(b"", final=True))
+            temp_file.close()
 
-        try:
             # Run loaddata command
-            call_command("loaddata", temp_file_path, verbosity=0)
+            # Restore into the database this connector is bound to, not always "default".
+            call_command("loaddata", temp_file_path, verbosity=0, database=self.database_name)
         finally:
-            # Best effort clean-up of temporary file
+            # Close before unlinking: Windows refuses to delete a file that is
+            # still open, and decoding can raise before the success-path
+            # close() above. close() is a no-op when already closed.
+            temp_file.close()
             with contextlib.suppress(OSError):
                 os.unlink(temp_file_path)

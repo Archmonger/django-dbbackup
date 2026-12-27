@@ -1,7 +1,9 @@
 from io import StringIO
 from unittest.mock import patch
 
-from django.core.management import execute_from_command_line
+import pytest
+from django.core.management import call_command, execute_from_command_line
+from django.core.management.base import CommandError
 from django.test import TestCase
 
 from dbbackup.management.commands.listbackups import Command as ListbackupsCommand
@@ -108,3 +110,27 @@ class ListbackupsCommandArgComputingTest(TestCase):
         stdout.readline()
         for line in stdout.readlines():
             assert ".tar" in line
+
+
+class ListbackupsCommandContentTypeTest(TestCase):
+    def setUp(self):
+        HANDLED_FILES["written_files"] = [
+            (f, None)
+            for f in [
+                "2015-02-06-042810_foo.db",
+                "2015-02-06-042810_foo.tar",
+            ]
+        ]
+
+    def test_invalid_content_type_cli_raises_usage_error(self):
+        """An invalid --content-type on the CLI must fail with a usage error
+        instead of a bare TypeError from the storage layer (regression #13)."""
+        with pytest.raises(SystemExit):
+            execute_from_command_line(["", "listbackups", "--content-type", "bogus"])
+
+    def test_invalid_content_type_call_command_raises_command_error(self):
+        """An invalid content_type passed via call_command must raise
+        CommandError (or be rejected by argparse), never TypeError
+        (regression #13)."""
+        with pytest.raises((CommandError, SystemExit)):
+            call_command("listbackups", content_type="bogus", verbosity=0)

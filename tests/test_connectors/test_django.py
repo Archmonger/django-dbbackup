@@ -2,9 +2,13 @@
 Tests for Django native serializer connector.
 """
 
+import os
+import tempfile
+from io import BytesIO
 from tempfile import SpooledTemporaryFile
 from unittest.mock import patch
 
+import pytest
 from django.test import TestCase
 
 from dbbackup.db.django import DjangoConnector
@@ -269,3 +273,86 @@ class DjangoConnectorTest(TestCase):
         # Check that we have compressed data
         compressed_file.seek(0)
         assert len(compressed_file.read()) > 0
+
+    @patch("dbbackup.db.django.call_command")
+    def test_create_dump_targets_connector_database(self, mock_call_command):
+        """dumpdata must dump the database the connector is bound to, not
+        always 'default'."""
+
+        def mock_dumpdata(*args, **kwargs):
+            if "stdout" in kwargs:
+                kwargs["stdout"].write("[]")
+
+        mock_call_command.side_effect = mock_dumpdata
+
+        connector = DjangoConnector()
+        connector.database_name = "secondary"
+        connector.create_dump()
+
+        assert mock_call_command.call_args[1]["database"] == "secondary"
+
+    @patch("dbbackup.db.django.call_command")
+    def test_restore_dump_targets_connector_database(self, mock_call_command):
+        """loaddata must restore into the database the connector is bound to,
+        not always 'default'."""
+        connector = DjangoConnector()
+        connector.database_name = "secondary"
+        connector.restore_dump(BytesIO(b"[]"))
+
+        assert mock_call_command.call_args[1]["database"] == "secondary"
+
+    @patch("dbbackup.db.django.call_command")
+    def test_restore_dump_handles_utf8_across_chunk_boundary(self, mock_call_command):
+        """A multi-byte UTF-8 character straddling the 8192-byte read-chunk
+        boundary must not crash the copy with UnicodeDecodeError."""
+        captured = {}
+
+        def fake_loaddata(name, path, *args, **kwargs):
+            with open(path, "rb") as f:
+                captured["content"] = f.read()
+
+        mock_call_command.side_effect = fake_loaddata
+
+        prefix = b'[{"model": "testapp.textmodel", "pk": 1, "fields": {"field": "'
+        pad_len = 8191 - len(prefix)
+        text = "a" * pad_len + "\xe9" + "tail"
+        payload = prefix + text.encode("utf-8") + b'"}]'
+        assert payload[8191:8193] == b"\xc3\xa9", "test setup must straddle the chunk boundary"
+
+        connector = DjangoConnector()
+        connector.restore_dump(BytesIO(payload))
+
+        assert captured["content"] == payload
+
+    @patch("dbbackup.db.django.call_command")
+    def test_restore_dump_removes_tempfile_when_copy_or_loaddata_fails(self, mock_call_command):
+        """The temporary fixture file must be cleaned up even when the copy or
+        loaddata step raises."""
+        connector = DjangoConnector()
+
+        # Phase 1: the loaddata step fails.
+        mock_call_command.side_effect = RuntimeError("loaddata exploded")
+        with tempfile.TemporaryDirectory() as isolated_tmp:
+            orig_tempdir = tempfile.tempdir
+            tempfile.tempdir = isolated_tmp
+            try:
+                with pytest.raises(RuntimeError):
+                    connector.restore_dump(BytesIO(b"[]"))
+                assert os.listdir(isolated_tmp) == []
+            finally:
+                tempfile.tempdir = orig_tempdir
+
+        # Phase 2: the copy phase fails on invalid UTF-8. The temp file is
+        # created before loaddata runs, so it must be removed even when the
+        # dump itself cannot be decoded.
+        mock_call_command.side_effect = None
+        bad_dump = BytesIO(b'{"fields": {"field": "\xff\xfe not utf-8"}}')
+        with tempfile.TemporaryDirectory() as isolated_tmp:
+            orig_tempdir = tempfile.tempdir
+            tempfile.tempdir = isolated_tmp
+            try:
+                with pytest.raises(UnicodeDecodeError):
+                    connector.restore_dump(bad_dump)
+                assert os.listdir(isolated_tmp) == [], "temp fixture file leaked when copy failed"
+            finally:
+                tempfile.tempdir = orig_tempdir

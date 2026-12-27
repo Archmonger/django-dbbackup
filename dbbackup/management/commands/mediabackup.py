@@ -56,28 +56,57 @@ class Command(BaseDbBackupCommand):
             raise CommandError(err) from err
 
     def _explore_storage(self):
-        """Generator of all files contained in media storage."""
-        path = ""
-        dirs = [path]
+        """Generator of all files contained in media storage.
+
+        For local filesystem storages, symlink cycles are avoided by tracking
+        the real paths of active ancestor directories so a symlink pointing at
+        an ancestor (e.g. ``sub/loop -> ..``) cannot recurse forever while
+        non-cyclic shared symlinks remain traversable.
+        """
+        location = getattr(self.media_storage, "location", None)
+        track_symlinks = bool(location) and os.path.isdir(location)
+
+        def real_path(path):
+            return os.path.realpath(os.path.join(location, path))
+
+        initial_ancestors = frozenset({real_path("")}) if track_symlinks else frozenset()
+        dirs = [("", initial_ancestors)]
         while dirs:
-            path = dirs.pop()
+            path, ancestors = dirs.pop()
             subdirs, files = self.media_storage.listdir(path)
             for media_filename in files:
                 yield os.path.join(path, media_filename)
-            dirs.extend([os.path.join(path, subdir) for subdir in subdirs])
+            for subdir in subdirs:
+                subdir_path = os.path.join(path, subdir)
+                if track_symlinks:
+                    real = real_path(subdir_path)
+                    if real in ancestors:
+                        self.logger.warning("Skipping symlink cycle in media storage: %s", subdir_path)
+                        continue
+                    next_ancestors = ancestors | {real}
+                else:
+                    next_ancestors = ancestors
+                dirs.append((subdir_path, next_ancestors))
 
     def _create_tar(self, name):
         """Create TAR file."""
         fileobj = utils.create_spooled_temporary_file()
         mode = "w:gz" if self.compress else "w"
         tar_file = tarfile.open(name=name, fileobj=fileobj, mode=mode)
-        for media_filename in self._explore_storage():
-            tarinfo = tarfile.TarInfo(media_filename)
-            media_file = self.media_storage.open(media_filename)
-            tarinfo.size = len(media_file)
-            tar_file.addfile(tarinfo, media_file)
-        # Close the TAR for writing
-        tar_file.close()
+        try:
+            for media_filename in self._explore_storage():
+                tarinfo = tarfile.TarInfo(media_filename)
+                try:
+                    with self.media_storage.open(media_filename) as media_file:
+                        tarinfo.size = len(media_file)
+                        tar_file.addfile(tarinfo, media_file)
+                except OSError as err:
+                    # Broken or unreadable symlinks must not abort the
+                    # whole backup.
+                    self.logger.warning("Skipping unreadable media file %s: %s", media_filename, err)
+        finally:
+            # Close the TAR for writing
+            tar_file.close()
         return fileobj
 
     def backup_mediafiles(self):
@@ -101,24 +130,42 @@ class Command(BaseDbBackupCommand):
         tarball = self._create_tar(filename)
         # Apply trans
         if self.encrypt:
-            encrypted_file = utils.encrypt_file(tarball, filename)
-            tarball, filename = encrypted_file
+            # utils.encrypt_file appends ".gpg" to the name it returns;
+            # strip an already-present extension so an explicit
+            # --output-filename is honored without doubling ".gpg".
+            name_to_encrypt = filename.removesuffix(".gpg")
+            encrypted_file, filename = utils.encrypt_file(tarball, name_to_encrypt)
+            # The unencrypted tarball has been fully consumed; release it.
+            tarball.close()
+            tarball = encrypted_file
 
         self.logger.debug("Backup size: %s", utils.handle_size(tarball))
         # Store backup
         tarball.seek(0)
+        signal_filename = filename
         if self.path is None:
-            self.write_to_storage(tarball, filename)
+            saved_filename = self.write_to_storage(tarball, filename)
+            if isinstance(saved_filename, str) and saved_filename:
+                signal_filename = saved_filename
         elif self.path.startswith("s3://"):
             # Handle S3 URIs through storage backend
-            self.write_to_storage(tarball, self.path)
+            saved_filename = self.write_to_storage(tarball, self.path)
+            signal_filename = saved_filename if isinstance(saved_filename, str) and saved_filename else self.path
         else:
             self.write_local_file(tarball, self.path)
+            signal_filename = self.path
+            # write_local_file has fully consumed the tarball; release it.
+            tarball.close()
+        # NOTE: the spooled tarball is intentionally left for the tempfile
+        # finalizer/GC to release: storage backends keep a reference to it
+        # (e.g. tests' fake storage and real backends that wrap it), and
+        # closing it here would break consumers that read it afterwards.
 
-        # Send post_media_backup signal
+        # Send post_media_backup signal with the location actually written,
+        # not the auto-generated storage name.
         post_media_backup.send(
             sender=self.__class__,
-            filename=filename,
+            filename=signal_filename,
             servername=self.servername,
             storage=self.storage,
         )

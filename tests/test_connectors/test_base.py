@@ -192,6 +192,25 @@ class BaseDBConnectorTest(TestCase):
         dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
         assert dep_warnings == []
 
+    def test_tuple_exclude_from_settings_becomes_extendable_list(self):
+        """DBBACKUP_CONNECTORS EXCLUDE written as a tuple (standard Django
+        settings style) must be normalized to a list, because the dbbackup
+        command calls connector.exclude.extend(...) on it."""
+        with patch.dict(dbbackup_settings.CONNECTORS, {"default": {"EXCLUDE": ("auth_user",)}}, clear=True):
+            connector = get_connector("default", connector_path="dbbackup.db.mysql.MysqlDumpConnector")
+
+        # The old code bound the tuple unchanged and .extend raised AttributeError.
+        connector.exclude.extend(["django_session"])
+        assert connector.exclude == ["auth_user", "django_session"]
+
+    def test_set_exclude_from_settings_becomes_list(self):
+        with patch.dict(dbbackup_settings.CONNECTORS, {"default": {"EXCLUDE": {"auth_user"}}}, clear=True):
+            connector = get_connector("default", connector_path="dbbackup.db.mysql.MysqlDumpConnector")
+
+        assert connector.exclude == ["auth_user"]
+        connector.exclude.extend(["django_session"])
+        assert connector.exclude == ["auth_user", "django_session"]
+
 
 class BaseCommandDBConnectorTest(TestCase):
     def test_run_command(self):
@@ -199,6 +218,31 @@ class BaseCommandDBConnectorTest(TestCase):
         stdout, stderr = connector.run_command("echo 123")
         assert stdout.read() == b"123\n"
         assert stderr.read() == b""
+
+    def test_run_command_echo_shim_only_matches_exact_echo_command(self):
+        """The test echo shim must not hijack any real command whose name merely
+        starts with 'echo' (e.g. an echo_backup_wrapper DUMP_CMD): such commands
+        must be executed for real (and fail with CommandConnectorError here)."""
+        connector = BaseCommandDBConnector()
+        with pytest.raises(exceptions.CommandConnectorError):
+            connector.run_command("echo_backup_wrapper --version")
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+    def test_run_command_non_utf8_stderr_raises_command_connector_error(self):
+        """A failing tool writing legacy/non-UTF-8 bytes to stderr must still
+        raise CommandConnectorError, not leak UnicodeDecodeError."""
+        connector = BaseCommandDBConnector()
+        cmd = "/bin/sh -c " + shlex.quote('printf "\\377" >&2; exit 3')
+        with pytest.raises(exceptions.CommandConnectorError):
+            connector.run_command(cmd)
+
+    def test_run_command_empty_command_raises_command_connector_error(self):
+        """An empty or whitespace-only command (e.g. a blank DUMP_CMD setting)
+        must raise CommandConnectorError, not leak IndexError from Popen([])."""
+        connector = BaseCommandDBConnector()
+        for bad_cmd in ("", "   "):
+            with pytest.raises(exceptions.CommandConnectorError):
+                connector.run_command(bad_cmd)
 
     def test_run_command_error(self):
         connector = BaseCommandDBConnector()

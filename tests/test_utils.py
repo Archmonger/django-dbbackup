@@ -1,3 +1,5 @@
+import gzip
+import io
 import os
 import shlex
 import shutil
@@ -5,12 +7,14 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from io import StringIO
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 
 import django
 import pytest
 from django.core import mail
 from django.core.exceptions import ImproperlyConfigured
+from django.core.files.base import ContentFile
 from django.test import TestCase, override_settings
 
 from dbbackup import settings, utils
@@ -551,3 +555,258 @@ class FilenameGenerateEdgeCasesTest(TestCase):
         # This function always returns empty string according to the TODO comment
         result = utils.filename_details("any_file.txt")
         assert result == ""
+
+
+class HandleSizePositionTest(TestCase):
+    def test_stream_position_preserved(self):
+        stream = io.BytesIO(b"important backup payload")
+        assert stream.tell() == 0
+        size_str = utils.handle_size(stream)
+        assert size_str == "24.0 B"
+        assert stream.tell() == 0
+        assert stream.read() == b"important backup payload"
+
+
+class EmailUncaughtExceptionReturnTest(TestCase):
+    @patch("dbbackup.settings.SEND_EMAIL", False)
+    @patch("dbbackup.utils.connection")
+    def test_return_value_preserved(self, mock_connection):
+        @utils.email_uncaught_exception
+        def compute_status():
+            return "backup-ok"
+
+        assert compute_status() == "backup-ok"
+        mock_connection.close.assert_called_once()
+
+    @patch("dbbackup.settings.SEND_EMAIL", False)
+    @patch("dbbackup.utils.connection")
+    def test_exception_still_propagates(self, mock_connection):
+        @utils.email_uncaught_exception
+        def boom():
+            raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError):
+            boom()
+        mock_connection.close.assert_called_once()
+
+
+class CreateSpooledTemporaryFileEdgeCasesTest(TestCase):
+    def test_readonly_file_is_readable(self):
+        with tempfile.TemporaryDirectory() as sandbox:
+            readonly_path = os.path.join(sandbox, "readonly_backup.dump")
+            with open(readonly_path, "wb") as fd:
+                fd.write(b"backup-data")
+            os.chmod(readonly_path, 0o444)
+            try:
+                spooled = utils.create_spooled_temporary_file(filepath=readonly_path)
+                spooled.seek(0)
+                assert spooled.read() == b"backup-data"
+                spooled.close()
+            finally:
+                os.chmod(readonly_path, 0o644)
+
+    def test_input_file_handle_is_closed(self):
+        import builtins
+
+        real_open = builtins.open
+        opened = []
+
+        def tracking_open(file, *args, **kwargs):
+            handle = real_open(file, *args, **kwargs)
+            opened.append(handle)
+            return handle
+
+        with tempfile.TemporaryDirectory() as sandbox:
+            path = os.path.join(sandbox, "backup.dump")
+            with open(path, "wb") as fd:
+                fd.write(b"backup-data")
+            with patch("builtins.open", side_effect=tracking_open):
+                spooled = utils.create_spooled_temporary_file(filepath=path)
+                spooled.seek(0)
+                assert spooled.read() == b"backup-data"
+                spooled.close()
+
+        assert opened, "input file was never opened"
+        assert all(handle.closed for handle in opened)
+
+
+class EncryptFilePathContainmentTest(TestCase):
+    """encrypt_file() must keep its GPG output inside the temporary directory."""
+
+    @staticmethod
+    def _fake_gpg(inputfile, filepath, recipients, always_trust):
+        with open(filepath, "wb") as out:
+            out.write(b"CIPHERTEXT")
+        return True
+
+    def test_absolute_filename_cannot_escape_or_delete(self):
+        with tempfile.TemporaryDirectory() as sandbox:
+            victim_base = os.path.join(sandbox, "important_file")
+            victim_gpg = f"{victim_base}.gpg"
+            with open(victim_gpg, "wb") as out:
+                out.write(b"PRE-EXISTING-CRITICAL-DATA")
+
+            source = io.BytesIO(b"payload")
+            with patch("dbbackup.utils._gpg_encrypt_file", side_effect=self._fake_gpg):
+                encrypted, name = utils.encrypt_file(source, victim_base)
+            encrypted.close()
+
+            assert name == "important_file.gpg"
+            assert os.path.exists(victim_gpg)
+            with open(victim_gpg, "rb") as out:
+                assert out.read() == b"PRE-EXISTING-CRITICAL-DATA"
+
+    def test_traversal_filename_is_contained(self):
+        source = io.BytesIO(b"payload")
+        with patch("dbbackup.utils._gpg_encrypt_file", side_effect=self._fake_gpg):
+            encrypted, name = utils.encrypt_file(source, "../../evil")
+        encrypted.close()
+        assert name == "evil.gpg"
+
+    def test_hierarchical_filename_creates_subdirs(self):
+        source = io.BytesIO(b"payload")
+        with patch("dbbackup.utils._gpg_encrypt_file", side_effect=self._fake_gpg):
+            encrypted, name = utils.encrypt_file(source, "2026/05/backup.sql")
+        encrypted.seek(0)
+        assert encrypted.read() == b"CIPHERTEXT"
+        encrypted.close()
+        # Returned storage keys keep POSIX forward slashes on every platform.
+        assert name == "2026/05/backup.sql.gpg"
+
+    def test_windows_drive_and_unc_filenames_are_contained(self):
+        for raw_name, expected in (
+            ("D:evil", "evil.gpg"),
+            ("D:sub/evil", "evil.gpg"),
+            (r"C:\Users\mark\evil", "evil.gpg"),
+            (r"\\server\share\evil", "evil.gpg"),
+        ):
+            recorded_paths = []
+
+            def fake_gpg(inputfile, filepath, recipients, always_trust, _paths=recorded_paths):
+                _paths.append(filepath)
+                return self._fake_gpg(inputfile, filepath, recipients, always_trust)
+
+            source = io.BytesIO(b"payload")
+            with patch("dbbackup.utils._gpg_encrypt_file", side_effect=fake_gpg):
+                encrypted, name = utils.encrypt_file(source, raw_name)
+            encrypted.close()
+            assert name == expected
+            assert len(recorded_paths) == 1
+            assert os.path.basename(recorded_paths[0]) == expected
+
+    def test_binary_stream_without_mode_attribute(self):
+        for stream in (io.BytesIO(b"sqlite-dump"), ContentFile(b"sqlite-dump")):
+            with patch("dbbackup.utils._gpg_encrypt_file", side_effect=self._fake_gpg):
+                encrypted, _name = utils.encrypt_file(stream, "backup.sqlite3")
+            encrypted.close()
+
+
+class SuffixStrippingTest(TestCase):
+    @staticmethod
+    def _make_gz(payload=b"hello"):
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb") as gz:
+            gz.write(payload)
+        buf.seek(0)
+        return buf
+
+    def test_uncompress_strips_only_trailing_gz(self):
+        uncompressed, name = utils.uncompress_file(self._make_gz(), "app.gz.example.com-2026-01-01-120000.tar.gz")
+        uncompressed.close()
+        assert name == "app.gz.example.com-2026-01-01-120000.tar"
+
+    def test_uncompress_simple_gz_suffix(self):
+        _uncompressed, name = utils.uncompress_file(self._make_gz(), "foo.gz")
+        assert name == "foo"
+
+    @patch("gnupg.GPG")
+    def test_unencrypt_strips_only_trailing_gpg(self, mock_gpg_cls):
+        def fake_decrypt(fileobj_or_path, passphrase, output):
+            with open(output, "wb") as out:
+                out.write(b"decrypted")
+            return True
+
+        mock_gpg_cls.return_value.decrypt_file.side_effect = fake_decrypt
+        decrypted, name = utils.unencrypt_file(
+            io.BytesIO(b"cipher"), "my.gpg.host-2026-01-01-120000.sql.gpg", passphrase="secret"
+        )
+        decrypted.close()
+        assert name == "my.gpg.host-2026-01-01-120000.sql"
+
+    @patch("gnupg.GPG")
+    def test_unencrypt_dot_gpg_filename_raises_decryption_error(self, mock_gpg_cls):
+        class FailedResult:
+            status = "decryption failed"
+
+            def __bool__(self):
+                return False
+
+        mock_gpg_cls.return_value.decrypt_file.return_value = FailedResult()
+        with pytest.raises(utils.DecryptionError):
+            utils.unencrypt_file(io.BytesIO(b"cipher"), ".gpg", passphrase="secret")
+
+
+class FilenameToDateEdgeCasesTest(TestCase):
+    def test_invalid_calendar_digits_returns_none(self):
+        # Digits match the default DATE_FORMAT regex but are not a real date.
+        assert utils.filename_to_date("export-1234-56-78-901234.txt") is None
+
+    def test_valid_timestamp_after_invalid_prefix_digits(self):
+        parsed = utils.filename_to_date("node-1234-56-78-901234-2026-05-01-120000.dump")
+        assert parsed == datetime(2026, 5, 1, 12, 0, 0)  # noqa: DTZ001
+
+    def test_servername_digits_do_not_shadow_timestamp(self):
+        parsed = utils.filename_to_date("default-srv20200101-20260103.psql", "%Y%m%d")
+        assert parsed == datetime(2026, 1, 3)  # noqa: DTZ001
+
+    def test_no_match_returns_none(self):
+        assert utils.filename_to_date("plain-file.txt") is None
+
+
+class DatefmtToRegexEdgeCasesTest(TestCase):
+    def test_escaped_percent_is_literal(self):
+        datefmt = "%%Y_%Y-%m-%d"
+        rendered = datetime(2026, 5, 1, 14, 30, 45).strftime(datefmt)  # noqa: DTZ001
+        assert rendered == "%Y_2026-05-01"
+        match = utils.datefmt_to_regex(datefmt).search(f"db-host-{rendered}.dump")
+        assert match and match.groups()[0] == rendered
+
+    def test_trailing_escaped_percent(self):
+        datefmt = "%Y-%m-%d%%"
+        rendered = datetime(2026, 5, 1).strftime(datefmt)  # noqa: DTZ001
+        assert rendered == "2026-05-01%"
+        match = utils.datefmt_to_regex(datefmt).search(f"db-host-{rendered}.dump")
+        assert match and match.groups()[0] == rendered
+
+    def test_regex_metacharacters_are_escaped(self):
+        regex = utils.datefmt_to_regex("%Y.%m.%d")
+        assert regex.search("backup-2026-05-01.dump") is None
+        assert regex.search("backup-2026.05.01.dump") is not None
+
+    def test_open_bracket_does_not_raise(self):
+        utils.datefmt_to_regex("%Y[%m")
+
+    def test_w005_valid_directives(self):
+        now = datetime(2026, 5, 1, 14, 30, 45)  # noqa: DTZ001
+        for datefmt in ("%Y-%m-%d_%I%M%S%p", "%G-W%V-%u"):
+            rendered = now.strftime(datefmt)
+            match = utils.datefmt_to_regex(datefmt).search(f"db-host-{rendered}.dump")
+            assert match, datefmt
+            assert match.groups()[0] == rendered
+
+
+class FilenameGeneratePathlikeTest(TestCase):
+    def test_pathlib_database_name(self):
+        filename = utils.filename_generate(
+            extension="dump", database_name=Path("/var/lib/myapp/db.sqlite3"), servername="host"
+        )
+        assert "db" in filename
+        assert "/" not in filename
+
+    def test_windows_pathlike_database_name(self):
+        database_name = PureWindowsPath(r"C:\Users\mark\myapp.sqlite3")
+        filename = utils.filename_generate(extension="dump", database_name=database_name, servername="host")
+        assert "myapp" in filename
+        assert "\\" not in filename
+        assert ":" not in filename
+        assert utils.normalize_database_name(r"C:\Users\mark\myapp.sqlite3") == "myapp"

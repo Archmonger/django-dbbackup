@@ -26,15 +26,16 @@ class MysqlDumpConnector(BaseCommandDBConnector):
         cmd = f"{self.dump_cmd} --quick"
         cmd += self._connection_target()
         if self.settings.get("USER"):
-            cmd += f" --user={self.settings['USER']}"
+            cmd += f" --user={shlex.quote(self.settings['USER'])}"
         if self.settings.get("PASSWORD"):
             cmd += f" --password={shlex.quote(self.settings['PASSWORD'])}"
 
+        name = self.settings["NAME"]
         for table in self.exclude:
-            cmd += f" --ignore-table={self.settings['NAME']}.{table}"
+            cmd += f" --ignore-table={shlex.quote(name + '.' + table)}"
         if dump_options := self._format_dump_options():
             cmd += f" {dump_options}"
-        cmd += f" {self.settings['NAME']}"
+        cmd += f" {shlex.quote(name)}"
         if self.dump_suffix:
             self._warn_deprecated_setting("dump_suffix")
         cmd = f"{self.dump_prefix} {cmd} {self.dump_suffix}"
@@ -45,13 +46,13 @@ class MysqlDumpConnector(BaseCommandDBConnector):
         cmd = f"{self.restore_cmd}"
         cmd += self._connection_target()
         if self.settings.get("USER"):
-            cmd += f" --user={self.settings['USER']}"
+            cmd += f" --user={shlex.quote(self.settings['USER'])}"
         if self.settings.get("PASSWORD"):
             cmd += f" --password={shlex.quote(self.settings['PASSWORD'])}"
 
         if restore_options := self._format_restore_options():
             cmd += f" {restore_options}"
-        cmd += f" {self.settings['NAME']}"
+        cmd += f" {shlex.quote(self.settings['NAME'])}"
         if self.restore_suffix:
             self._warn_deprecated_setting("restore_suffix")
         cmd = f"{self.restore_prefix} {cmd} {self.restore_suffix}"

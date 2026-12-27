@@ -3,6 +3,7 @@
 import importlib
 
 import pytest
+from django.core.management.base import CommandError
 from django.test import TestCase, override_settings
 
 import dbbackup.settings
@@ -65,6 +66,16 @@ def broken_validator(metadata):
 
 def non_bool_validator(metadata):
     return "not a boolean"
+
+
+def region_command_error_validator(metadata):
+    msg = "Cross-region restore is not allowed."
+    raise CommandError(msg)
+
+
+def failing_setter(metadata):
+    msg = "vault unavailable"
+    raise RuntimeError(msg)
 
 
 DEFAULT_META = {"ENGINE": "django.db.backends.sqlite3"}
@@ -186,3 +197,27 @@ class CustomMetadataTest(TestCase):
 
         with pytest.raises(TypeError, match="DBBACKUP_RESTORE_METADATA_VALIDATOR must return a boolean or None"):
             assert dbbackup.utils.validate_user_metadata({"CSMT_VAL": TEST_VAL}) is False
+
+
+class CommandErrorPropagationTest(TestCase):
+    @override_settings(DBBACKUP_RESTORE_METADATA_VALIDATOR="tests.test_user_metadata.region_command_error_validator")
+    def test_command_error_from_validator_propagates(self):
+        """Custom validators signal user-facing failures with CommandError (per
+        docs/src/configuration.md); it must not be masked as ValueError."""
+        importlib.reload(dbbackup.settings)
+
+        with pytest.raises(CommandError, match="Cross-region restore"):
+            dbbackup.utils.validate_user_metadata({"region": "eu-west-1"})
+
+
+class MetadataSetterLoggingTest(TestCase):
+    @override_settings(DBBACKUP_BACKUP_METADATA_SETTER="tests.test_user_metadata.failing_setter")
+    def test_setter_exception_logged_without_raw_placeholder(self):
+        importlib.reload(dbbackup.settings)
+
+        with self.assertLogs("dbbackup", level="ERROR") as captured:
+            assert dbbackup.utils.get_user_metadata(DEFAULT_META) == {}
+
+        joined = "\n".join(captured.output)
+        assert "Error loading custom metadata" in joined
+        assert "%s" not in joined
