@@ -1,8 +1,8 @@
 import warnings
 from io import BytesIO
-from unittest.mock import mock_open, patch
+from unittest.mock import Mock, mock_open, patch
 
-from django.db import IntegrityError, connection, transaction
+from django.db import IntegrityError, OperationalError, connection, transaction
 from django.test import TestCase, TransactionTestCase
 
 from dbbackup.db.exceptions import RestoreError
@@ -599,6 +599,77 @@ class SqliteConnectorRegressionTest(TestCase):
             assert "view_referencing_excluded_reg" not in names
         finally:
             fresh.close()
+
+    def test_flatten_create_table_preserves_escaped_and_alternative_identifier_quotes(self):
+        sql = (
+            "CREATE TABLE t (\n"
+            "a TEXT DEFAULT 'it''s\nok',\n"
+            'b TEXT DEFAULT "co""l\numn",\n'
+            "`c``ol\numn` TEXT,\n"
+            "[br\nacket] TEXT\n"
+            ")"
+        )
+
+        flattened = SqliteConnector._flatten_create_table(sql)
+
+        assert "'it''s\nok'" in flattened
+        assert '"co""l\numn"' in flattened
+        assert "`c``ol\numn`" in flattened
+        assert "[br\nacket]" in flattened
+        outside_literals = (
+            flattened
+            .replace("'it''s\nok'", "")
+            .replace('"co""l\numn"', "")
+            .replace("`c``ol\numn`", "")
+            .replace("[br\nacket]", "")
+        )
+        assert "\n" not in outside_literals
+
+    def test_iter_sql_identifiers_handles_all_quote_styles_and_comments(self):
+        sql = (
+            "'skip ''quoted'' excluded' "
+            '"double""quoted" '
+            "`back``tick` "
+            "[bracket] "
+            "-- comment_excluded\n"
+            "/* block_excluded */ "
+            "kept"
+        )
+
+        assert list(SqliteConnector._iter_sql_identifiers(sql)) == [
+            'double"quoted',
+            "back`tick",
+            "bracket",
+            "kept",
+        ]
+
+    def test_references_excluded_table_ignores_literals_and_comments_for_all_quote_styles(self):
+        connector = SqliteConnector()
+        connector.exclude = ["excluded_tbl"]
+
+        for sql in (
+            'SELECT * FROM "excluded_tbl"',
+            "SELECT * FROM `excluded_tbl`",
+            "SELECT * FROM [excluded_tbl]",
+        ):
+            assert connector._references_excluded_table(sql), sql
+        for sql in (
+            "SELECT 'excluded_tbl'",
+            "SELECT 1 -- excluded_tbl",
+            "SELECT 1 /* excluded_tbl */",
+        ):
+            assert not connector._references_excluded_table(sql), sql
+
+    def test_shadow_tables_returns_none_when_pragma_is_unsupported(self):
+        cursor = Mock()
+        cursor.execute.side_effect = OperationalError("no such pragma: table_list")
+
+        assert SqliteConnector._shadow_tables(cursor) is None
+
+    def test_dump_falls_back_when_table_list_pragma_is_unavailable(self):
+        with patch.object(SqliteConnector, "_shadow_tables", return_value=None):
+            dump = SqliteConnector().create_dump().read()
+        assert dump
 
 
 class SqliteBackupConnectorTest(TransactionTestCase):
