@@ -14,6 +14,10 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
+- Nothing (yet)!
+
+## [5.4.7] - 2026-12-26
+
 ### Added
 
 - Added unified `DUMP_OPTIONS` and `RESTORE_OPTIONS` settings for command-line database connectors (accepting either a string or a list of strings, placed before positional database arguments on MySQL and PostgreSQL `psql`, and integrated with `PgDumpBinaryConnector` identity-column restores), along with `--dump-options` on `dbbackup` and `--restore-options` on `dbrestore`.
@@ -468,7 +472,8 @@ Don't forget to remove deprecated code on each major release!
 
 - Miscellaneous maintenance and minor bug fixes.
 
-[Unreleased]: https://github.com/Archmonger/django-dbbackup/compare/5.4.6...HEAD
+[Unreleased]: https://github.com/Archmonger/django-dbbackup/compare/5.4.7...HEAD
+[5.4.7]: https://github.com/Archmonger/django-dbbackup/compare/5.4.6...5.4.7
 [5.4.6]: https://github.com/Archmonger/django-dbbackup/compare/5.4.5...5.4.6
 [5.4.5]: https://github.com/Archmonger/django-dbbackup/compare/5.4.4...5.4.5
 [5.4.4]: https://github.com/Archmonger/django-dbbackup/compare/5.4.3...5.4.4
