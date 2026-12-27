@@ -131,10 +131,14 @@ class SqliteConnector(BaseDBConnector):
             i += 1
         return "".join(out)
 
+    @staticmethod
+    def _quote_identifier(name):
+        escaped = name.replace('"', '""')
+        return f'"{escaped}"'
+
     def _foreign_key_parents(self, cursor, table_name):
         """Return the set of referenced tables that are part of the dump."""
-        quoted = table_name.replace('"', '""')
-        cursor.execute(f'PRAGMA foreign_key_list("{quoted}")')
+        cursor.execute(f"PRAGMA foreign_key_list({self._quote_identifier(table_name)})")
         return {row[2] for row in cursor.fetchall()}
 
     @staticmethod
@@ -147,14 +151,19 @@ class SqliteConnector(BaseDBConnector):
         parent cannot cascade-delete rows that the dump is about to restore.
         Tables in a dependency cycle keep their relative (alphabetical) order.
         """
-        name_set = set(table_names)
+        # SQLite table names are case-insensitive; map PRAGMA foreign_key_list
+        # parent names back to the canonical casing from sqlite_master and
+        # query each table's foreign keys once.
+        canonical = {name.casefold(): name for name in table_names}
+        deps = {
+            name: {canonical[p.casefold()] for p in parents_of(name) if p.casefold() in canonical} - {name}
+            for name in table_names
+        }
         remaining = list(table_names)
         ordered = []
         while remaining:
             unplaced = set(remaining)
-            # A self-reference never blocks ordering: the table's rows are
-            # written in one block anyway.
-            ready = [t for t in remaining if not (parents_of(t) & name_set & unplaced - {t})]
+            ready = [t for t in remaining if not (deps[t] & unplaced)]
             if not ready:
                 # Dependency cycle among the remaining tables: keep them in
                 # their relative (alphabetical) order.
@@ -208,9 +217,10 @@ class SqliteConnector(BaseDBConnector):
             if is_virtual:
                 # Virtual tables (e.g. FTS5) reassign rowids on plain INSERT,
                 # which would renumber rows after a delete left non-contiguous
-                # rowids. Dump the rowid explicitly so restore preserves it.
+                # rowids. Dump the rowid explicitly so restore preserves it,
+                # quoting column identifiers so reserved words or spaces work.
                 select_columns = ["rowid", *column_names]
-                columns_part = ",".join(select_columns)
+                columns_part = ",".join(self._quote_identifier(col) for col in select_columns)
             else:
                 select_columns = column_names
                 columns_part = ""
@@ -260,8 +270,12 @@ class SqliteConnector(BaseDBConnector):
         return {row[1] for row in cursor.fetchall() if len(row) >= 3 and row[2] == "shadow"}
 
     @staticmethod
-    def _iter_sql_identifiers(sql):
-        """Yield identifiers from SQL, ignoring string literals and comments."""
+    def _iter_sql_tokens(sql):
+        """Yield ``(kind, value)`` tokens from SQL, skipping string literals and comments.
+
+        ``kind`` is ``"word"`` for unquoted identifiers/keywords, ``"quoted"``
+        for quoted identifiers, or ``"punct"`` for single-character punctuation.
+        """
         i = 0
         n = len(sql)
         while i < n:
@@ -293,7 +307,7 @@ class SqliteConnector(BaseDBConnector):
                         break
                     chars.append(sql[i])
                     i += 1
-                yield "".join(chars)
+                yield ("quoted", "".join(chars))
                 continue
             if ch == "`":
                 # Backtick-quoted identifier: `` escapes a backtick.
@@ -309,14 +323,14 @@ class SqliteConnector(BaseDBConnector):
                         break
                     chars.append(sql[i])
                     i += 1
-                yield "".join(chars)
+                yield ("quoted", "".join(chars))
                 continue
             if ch == "[":
                 i += 1
                 start = i
                 while i < n and sql[i] != "]":
                     i += 1
-                yield sql[start:i]
+                yield ("quoted", sql[start:i])
                 i += 1 if i < n else 0
                 continue
             if ch == "-" and nxt == "-":
@@ -331,13 +345,118 @@ class SqliteConnector(BaseDBConnector):
                 start = i
                 while i < n and (sql[i].isalnum() or sql[i] in "_$"):
                     i += 1
-                yield sql[start:i]
+                yield ("word", sql[start:i])
                 continue
+            if not ch.isspace():
+                yield ("punct", ch)
+            i += 1
+
+    @classmethod
+    def _iter_sql_identifiers(cls, sql):
+        """Yield identifiers from SQL, ignoring string literals and comments."""
+        for kind, value in cls._iter_sql_tokens(sql):
+            if kind in ("word", "quoted"):
+                yield value
+
+    _FROM_CLAUSE_END_KEYWORDS = frozenset({
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "ORDER",
+        "LIMIT",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+        "WINDOW",
+        "SET",
+        "VALUES",
+        "SELECT",
+        "END",
+        "RETURNING",
+        "ON",
+        "USING",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "NATURAL",
+        "OUTER",
+    })
+
+    @classmethod
+    def _iter_referenced_tables(cls, sql):
+        """Yield table names appearing in table positions (FROM, JOIN, INTO, UPDATE)."""
+        tokens = list(cls._iter_sql_tokens(sql))
+        n = len(tokens)
+        i = 0
+        from_depths: list[int] = []
+        depth = 0
+
+        def read_table_name(idx):
+            if idx >= n or tokens[idx][0] not in ("word", "quoted"):
+                return None, idx
+            if idx + 2 < n and tokens[idx + 1] == ("punct", ".") and tokens[idx + 2][0] in ("word", "quoted"):
+                return tokens[idx + 2][1], idx + 3
+            return tokens[idx][1], idx + 1
+
+        while i < n:
+            kind, value = tokens[i]
+            if kind == "punct":
+                if value == "(":
+                    depth += 1
+                elif value == ")":
+                    if from_depths and from_depths[-1] == depth:
+                        from_depths.pop()
+                    depth = max(0, depth - 1)
+                elif value == ";":
+                    from_depths.clear()
+                elif value == "," and from_depths and from_depths[-1] == depth:
+                    table, next_i = read_table_name(i + 1)
+                    if table is not None:
+                        yield table
+                        i = next_i
+                        continue
+                i += 1
+                continue
+
+            upper = value.upper() if kind == "word" else ""
+            if from_depths and from_depths[-1] == depth and upper in cls._FROM_CLAUSE_END_KEYWORDS:
+                from_depths.pop()
+
+            if upper == "FROM":
+                table, next_i = read_table_name(i + 1)
+                from_depths.append(depth)
+                if table is not None:
+                    yield table
+                    i = next_i
+                    continue
+            elif upper in ("JOIN", "INTO"):
+                table, next_i = read_table_name(i + 1)
+                if table is not None:
+                    yield table
+                    i = next_i
+                    continue
+            elif upper == "UPDATE":
+                next_i = i + 1
+                # Skip trigger event clauses (``UPDATE OF col ON tbl`` / ``UPDATE ON tbl``)
+                if next_i < n and tokens[next_i][0] == "word" and tokens[next_i][1].upper() in ("OF", "ON"):
+                    i += 1
+                    continue
+                # Handle ``UPDATE OR <conflict-action> tbl``
+                if next_i + 1 < n and tokens[next_i][0] == "word" and tokens[next_i][1].upper() == "OR":
+                    next_i += 2
+                table, after_table = read_table_name(next_i)
+                if table is not None:
+                    yield table
+                    i = after_table
+                    continue
             i += 1
 
     def _references_excluded_table(self, sql):
         excluded_names = {name.casefold() for name in self.exclude}
-        return any(identifier.casefold() in excluded_names for identifier in self._iter_sql_identifiers(sql))
+        return any(table.casefold() in excluded_names for table in self._iter_referenced_tables(sql))
 
     def create_dump(self):
         if not self.connection.is_usable():

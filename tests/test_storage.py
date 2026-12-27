@@ -485,6 +485,46 @@ class StorageNameComponentFilterTest(TestCase):
                 "billing-2026-01-01-120000-web1.psql",
             ]
 
+    def test_partial_database_filter_works_with_servername(self):
+        HANDLED_FILES["written_files"] = [
+            ("app_prod-web1-2026-01-01-120000.psql", None),
+            ("app_prod-web2-2026-01-01-120000.psql", None),
+            ("app_prod-web10-2026-01-01-120000.psql", None),
+        ]
+        with patch.dict("django.conf.settings.DATABASES", {"app_prod": {}}, clear=True):
+            assert self.storage.list_backups(database="app", servername="web1") == [
+                "app_prod-web1-2026-01-01-120000.psql"
+            ]
+
+    def test_backup_filename_parts_splits_around_rightmost_valid_date(self):
+        assert Storage._backup_filename_parts("snap-2026-01-01-120000-web1-2026-01-01-120000.psql") == (
+            "snap-2026-01-01-120000-web1",
+            ".psql",
+        )
+        with patch("dbbackup.settings.DATE_FORMAT", "%Y-%m-%d-%I%M%S%p"):
+            assert Storage._backup_filename_parts("bad-9999-99-99-999999am-web1-2026-01-01-093000am.psql") == (
+                "bad-9999-99-99-999999am-web1",
+                ".psql",
+            )
+
+    def test_custom_template_post_date_dotted_servername_not_misclassified(self):
+        HANDLED_FILES["written_files"] = [
+            ("default-2026-01-01-120000-web.tar.internal.psql", None),
+            ("default-2026-01-01-120000-web.gpg.internal.psql", None),
+            ("default-2026-01-01-120000-web.gz.internal.psql.gpg", None),
+            ("2026-01-01-120000-web.gpg.internal.tar.gz", None),
+        ]
+        with patch("dbbackup.settings.FILENAME_TEMPLATE", "{databasename}-{datetime}-{servername}.{extension}"):
+            assert self.storage.list_backups(content_type="db") == [
+                "default-2026-01-01-120000-web.tar.internal.psql",
+                "default-2026-01-01-120000-web.gpg.internal.psql",
+                "default-2026-01-01-120000-web.gz.internal.psql.gpg",
+            ]
+            assert self.storage.list_backups(content_type="media") == ["2026-01-01-120000-web.gpg.internal.tar.gz"]
+            assert self.storage.list_backups(encrypted=True) == ["default-2026-01-01-120000-web.gz.internal.psql.gpg"]
+            assert self.storage.list_backups(compressed=True) == ["2026-01-01-120000-web.gpg.internal.tar.gz"]
+        assert Storage._extension_tokens("-no-dots") == []
+
     def test_clean_does_not_delete_other_database_backup(self):
         with patch.dict("django.conf.settings.DATABASES", {"app": {}, "app_analytics": {}}, clear=True):
             self.storage.clean_old_backups(content_type="db", database="app", keep_number=1)

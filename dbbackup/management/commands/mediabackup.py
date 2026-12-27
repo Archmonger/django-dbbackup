@@ -58,33 +58,35 @@ class Command(BaseDbBackupCommand):
     def _explore_storage(self):
         """Generator of all files contained in media storage.
 
-        Symlink cycles are avoided by tracking the real path of every
-        directory visited, so a symlink pointing at an ancestor (e.g.
-        ``sub/loop -> ..``) does not make the exploration recurse forever.
+        For local filesystem storages, symlink cycles are avoided by tracking
+        the real paths of active ancestor directories so a symlink pointing at
+        an ancestor (e.g. ``sub/loop -> ..``) cannot recurse forever while
+        non-cyclic shared symlinks remain traversable.
         """
         location = getattr(self.media_storage, "location", None)
+        track_symlinks = bool(location) and os.path.isdir(location)
 
         def real_path(path):
-            if location is not None:
-                path = os.path.join(location, path)
-            return os.path.realpath(path)
+            return os.path.realpath(os.path.join(location, path))
 
-        visited = {real_path("")}
-        path = ""
-        dirs = [path]
+        initial_ancestors = frozenset({real_path("")}) if track_symlinks else frozenset()
+        dirs = [("", initial_ancestors)]
         while dirs:
-            path = dirs.pop()
+            path, ancestors = dirs.pop()
             subdirs, files = self.media_storage.listdir(path)
             for media_filename in files:
                 yield os.path.join(path, media_filename)
             for subdir in subdirs:
                 subdir_path = os.path.join(path, subdir)
-                real = real_path(subdir_path)
-                if real in visited:
-                    self.logger.warning("Skipping symlink cycle in media storage: %s", subdir_path)
-                    continue
-                visited.add(real)
-                dirs.append(subdir_path)
+                if track_symlinks:
+                    real = real_path(subdir_path)
+                    if real in ancestors:
+                        self.logger.warning("Skipping symlink cycle in media storage: %s", subdir_path)
+                        continue
+                    next_ancestors = ancestors | {real}
+                else:
+                    next_ancestors = ancestors
+                dirs.append((subdir_path, next_ancestors))
 
     def _create_tar(self, name):
         """Create TAR file."""
@@ -132,8 +134,10 @@ class Command(BaseDbBackupCommand):
             # strip an already-present extension so an explicit
             # --output-filename is honored without doubling ".gpg".
             name_to_encrypt = filename.removesuffix(".gpg")
-            encrypted_file = utils.encrypt_file(tarball, name_to_encrypt)
-            tarball, filename = encrypted_file
+            encrypted_file, filename = utils.encrypt_file(tarball, name_to_encrypt)
+            # The unencrypted tarball has been fully consumed; release it.
+            tarball.close()
+            tarball = encrypted_file
 
         self.logger.debug("Backup size: %s", utils.handle_size(tarball))
         # Store backup
@@ -150,6 +154,8 @@ class Command(BaseDbBackupCommand):
         else:
             self.write_local_file(tarball, self.path)
             signal_filename = self.path
+            # write_local_file has fully consumed the tarball; release it.
+            tarball.close()
         # NOTE: the spooled tarball is intentionally left for the tempfile
         # finalizer/GC to release: storage backends keep a reference to it
         # (e.g. tests' fake storage and real backends that wrap it), and

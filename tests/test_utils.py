@@ -670,9 +670,29 @@ class EncryptFilePathContainmentTest(TestCase):
         encrypted.seek(0)
         assert encrypted.read() == b"CIPHERTEXT"
         encrypted.close()
-        # encrypt_file() returns os.path.normpath()'d name, which uses the
-        # platform separator (backslashes on Windows).
-        assert name == os.path.normpath("2026/05/backup.sql.gpg")
+        # Returned storage keys keep POSIX forward slashes on every platform.
+        assert name == "2026/05/backup.sql.gpg"
+
+    def test_windows_drive_and_unc_filenames_are_contained(self):
+        for raw_name, expected in (
+            ("D:evil", "evil.gpg"),
+            ("D:sub/evil", "evil.gpg"),
+            (r"C:\Users\mark\evil", "evil.gpg"),
+            (r"\\server\share\evil", "evil.gpg"),
+        ):
+            recorded_paths = []
+
+            def fake_gpg(inputfile, filepath, recipients, always_trust, _paths=recorded_paths):
+                _paths.append(filepath)
+                return self._fake_gpg(inputfile, filepath, recipients, always_trust)
+
+            source = io.BytesIO(b"payload")
+            with patch("dbbackup.utils._gpg_encrypt_file", side_effect=fake_gpg):
+                encrypted, name = utils.encrypt_file(source, raw_name)
+            encrypted.close()
+            assert name == expected
+            assert len(recorded_paths) == 1
+            assert os.path.basename(recorded_paths[0]) == expected
 
     def test_binary_stream_without_mode_attribute(self):
         for stream in (io.BytesIO(b"sqlite-dump"), ContentFile(b"sqlite-dump")):

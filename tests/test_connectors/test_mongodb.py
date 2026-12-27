@@ -60,6 +60,26 @@ class MongoDumpConnectorTest(TestCase):
         bad_members = [m for m in (host or "").split(",") if m.count(":") > 1]
         assert not bad_members, f"seed list corrupted: --host {host!r} (bad members: {bad_members})"
 
+    def test_create_dump_bare_and_bracketed_ipv6_hosts(self, mock_dump_cmd):
+        connector = MongoDumpConnector()
+        connector.settings["HOST"] = "::1"
+        connector.settings["PORT"] = 27018
+        connector.create_dump()
+        argv = shlex_split(mock_dump_cmd.call_args[0][0])
+        assert self._token_after(argv, "--host") == "[::1]:27018"
+
+        connector.settings["HOST"] = "2001:db8::1"
+        connector.settings.pop("PORT", None)
+        connector.create_dump()
+        argv = shlex_split(mock_dump_cmd.call_args[0][0])
+        assert self._token_after(argv, "--host") == "[2001:db8::1]:27017"
+
+        connector.settings["HOST"] = "[::1]:27019"
+        connector.settings["PORT"] = 27018
+        connector.create_dump()
+        argv = shlex_split(mock_dump_cmd.call_args[0][0])
+        assert self._token_after(argv, "--host") == "[::1]:27019"
+
     def test_create_dump_quotes_name_user_auth_source_and_exclude(self, mock_dump_cmd):
         """NAME, USER, AUTH_SOURCE and excludeCollection values must each reach
         mongodump as a single argument."""

@@ -385,6 +385,11 @@ class SqliteConnectorRegressionTest(TestCase):
     """Regressions for _write_dump schema fidelity."""
 
     @staticmethod
+    def _drop_table(name):
+        with connection.cursor() as cursor:
+            cursor.execute(f'DROP TABLE IF EXISTS "{name}"')
+
+    @staticmethod
     def _restore_into_fresh_db(dump_sql):
         """Execute a dump against a fresh in-memory database, statement by
         statement, and collect sqlite errors. Returns (fresh_conn, errors)."""
@@ -473,6 +478,7 @@ class SqliteConnectorRegressionTest(TestCase):
         FTS index."""
         with connection.cursor() as cursor:
             cursor.execute("CREATE VIRTUAL TABLE fts_docs_reg USING fts5(title)")
+            self.addCleanup(self._drop_table, "fts_docs_reg")
             cursor.execute("INSERT INTO fts_docs_reg VALUES ('first')")
             cursor.execute("INSERT INTO fts_docs_reg VALUES ('second')")
             cursor.execute("DELETE FROM fts_docs_reg WHERE title = 'first'")
@@ -503,6 +509,7 @@ class SqliteConnectorRegressionTest(TestCase):
     def test_ordinary_table_with_virtual_table_prefix_is_not_skipped_as_shadow(self):
         with connection.cursor() as cursor:
             cursor.execute("CREATE VIRTUAL TABLE fts_shadow_reg USING fts5(title)")
+            self.addCleanup(self._drop_table, "fts_shadow_reg")
             cursor.execute("CREATE TABLE fts_shadow_reg_archive (id INTEGER PRIMARY KEY, note TEXT)")
             cursor.execute("INSERT INTO fts_shadow_reg VALUES ('indexed')")
             cursor.execute("INSERT INTO fts_shadow_reg_archive VALUES (1, 'kept')")
@@ -642,6 +649,98 @@ class SqliteConnectorRegressionTest(TestCase):
             "bracket",
             "kept",
         ]
+
+    def test_fts5_virtual_table_with_reserved_and_spaced_columns_roundtrips(self):
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE VIRTUAL TABLE fts_quoted_cols USING fts5("order", "doc title")')
+            self.addCleanup(self._drop_table, "fts_quoted_cols")
+            cursor.execute("""INSERT INTO fts_quoted_cols(rowid, "order", "doc title") VALUES (1, 'first', 'hello')""")
+            cursor.execute("""INSERT INTO fts_quoted_cols(rowid, "order", "doc title") VALUES (5, 'fifth', 'world')""")
+
+        dump_sql = SqliteConnector().create_dump().read().decode("utf-8")
+
+        fresh, errors = self._restore_into_fresh_db(dump_sql)
+        try:
+            assert not errors, errors
+            rows = fresh.execute('SELECT rowid, "order", "doc title" FROM fts_quoted_cols ORDER BY rowid').fetchall()
+            assert rows == [(1, "first", "hello"), (5, "fifth", "world")]
+        finally:
+            fresh.close()
+
+    def test_restore_inside_transaction_preserves_cascade_children_case_insensitive_fk(self):
+        with connection.cursor() as cursor:
+            cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.execute('CREATE TABLE "z_parent_ci" (id INTEGER PRIMARY KEY, name TEXT)')
+            cursor.execute(
+                'CREATE TABLE "a_child_ci" ('
+                "  id INTEGER PRIMARY KEY, "
+                "  parent_id INTEGER REFERENCES Z_PARENT_CI(id) ON DELETE CASCADE"
+                ")"
+            )
+            cursor.execute("INSERT INTO \"z_parent_ci\" VALUES (1, 'orig')")
+            cursor.execute('INSERT INTO "a_child_ci" VALUES (10, 1)')
+
+        connector = SqliteConnector()
+        dump = connector.create_dump()
+
+        with transaction.atomic():
+            connector.restore_dump(dump)
+
+        with connection.cursor() as cursor:
+            assert cursor.execute('SELECT * FROM "z_parent_ci"').fetchall() == [(1, "orig")]
+            assert cursor.execute('SELECT * FROM "a_child_ci"').fetchall() == [(10, 1)]
+
+    def test_references_excluded_table_only_matches_table_positions(self):
+        connector = SqliteConnector()
+        connector.exclude = ["notes"]
+
+        for sql in (
+            'SELECT * FROM "notes"',
+            "SELECT * FROM `notes`",
+            "SELECT * FROM [notes]",
+            "SELECT * FROM orders o, notes n WHERE o.id = n.id",
+            "SELECT * FROM orders LEFT JOIN main.notes ON orders.id = notes.order_id",
+            "SELECT * FROM (SELECT * FROM notes) sub, orders",
+            "CREATE TRIGGER t AFTER INSERT ON orders BEGIN INSERT INTO main.notes(v) VALUES (NEW.v); END",
+            "CREATE TRIGGER t AFTER INSERT ON orders BEGIN UPDATE OR IGNORE notes SET v = 'x'; END",
+            "CREATE TRIGGER t AFTER INSERT ON orders BEGIN DELETE FROM notes WHERE id = NEW.id; END",
+        ):
+            assert connector._references_excluded_table(sql), sql
+
+        for sql in (
+            "SELECT 'notes'",
+            "SELECT 1 -- notes",
+            "SELECT 1 /* notes */",
+            "CREATE VIEW v_orders AS SELECT id, notes FROM orders",
+            "CREATE TRIGGER t AFTER UPDATE OF notes ON orders BEGIN UPDATE orders SET notes = 'ok'; END",
+            "CREATE TRIGGER t AFTER UPDATE ON orders BEGIN SELECT NEW.notes FROM orders; END",
+        ):
+            assert not connector._references_excluded_table(sql), sql
+
+    def test_exclude_keeps_view_and_trigger_with_same_named_column_on_kept_table(self):
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE notes_col_reg (id INTEGER PRIMARY KEY, body TEXT)")
+            cursor.execute("CREATE TABLE orders_col_reg (id INTEGER PRIMARY KEY, notes_col_reg TEXT)")
+            cursor.execute("CREATE VIEW v_orders_col_reg AS SELECT id, notes_col_reg FROM orders_col_reg")
+            cursor.execute(
+                "CREATE TRIGGER trg_orders_col_reg AFTER UPDATE OF notes_col_reg ON orders_col_reg BEGIN "
+                "UPDATE orders_col_reg SET notes_col_reg = 'synced' WHERE id = NEW.id; END"
+            )
+
+        connector = SqliteConnector()
+        connector.exclude = ["notes_col_reg"]
+        dump_sql = connector.create_dump().read().decode("utf-8")
+
+        assert "CREATE VIEW IF NOT EXISTS v_orders_col_reg" in dump_sql
+        assert "CREATE TRIGGER IF NOT EXISTS trg_orders_col_reg" in dump_sql
+        fresh, errors = self._restore_into_fresh_db(dump_sql)
+        try:
+            assert not errors, errors
+            names = {r[0] for r in fresh.execute("SELECT name FROM sqlite_master WHERE type IN ('view', 'trigger')")}
+            assert "v_orders_col_reg" in names
+            assert "trg_orders_col_reg" in names
+        finally:
+            fresh.close()
 
     def test_references_excluded_table_ignores_literals_and_comments_for_all_quote_styles(self):
         connector = SqliteConnector()

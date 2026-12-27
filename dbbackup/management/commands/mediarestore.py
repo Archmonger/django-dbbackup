@@ -13,21 +13,30 @@ from dbbackup.storage import get_storage, get_storage_class
 
 
 def normalize_media_path(name):
-    """Normalize an archive member name to a POSIX-style relative path."""
-    return str(name).replace("\\", "/")
+    """Normalize an archive member name to a POSIX-style relative path.
+
+    Backslashes are converted to ``/`` and harmless leading ``./`` prefixes
+    (from standard ``tar -C media .`` archives) are stripped while leaving
+    bare ``.`` untouched so :func:`is_safe_media_path` rejects it.
+    """
+    normalized = str(name).replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
 
 
 def is_safe_media_path(name):
     """
     Return ``True`` only if ``name`` is a safe relative path inside the
-    media storage: not absolute, no ``.``, ``..`` or empty components.
+    media storage: not absolute, no Windows drive prefix, no ``.``, ``..``
+    or empty components.
 
     Members failing this check must be rejected *before* any destructive
     operation (``exists()``/``delete()``) or write (``save()``) happens.
     """
     if not name or name in (".", ".."):
         return False
-    if posixpath.isabs(name) or ntpath.isabs(name):
+    if posixpath.isabs(name) or ntpath.isabs(name) or ntpath.splitdrive(name)[0]:
         return False
     return all(part not in ("", ".", "..") for part in name.split("/"))
 
@@ -105,6 +114,10 @@ class Command(BaseDbBackupCommand):
     def _restore_backup(self):
         self.logger.info("Restoring backup for media files")
         input_filename, input_file = self._get_backup_file(servername=self.servername)
+        # Preserve the original backup filename across decrypt/uncompress so
+        # pre_media_restore and post_media_restore report the same name
+        # consistently with dbrestore.
+        signal_filename = input_filename
         try:
             self.logger.info("Restoring: %s", input_filename)
 
@@ -126,7 +139,7 @@ class Command(BaseDbBackupCommand):
             # cancelled restores don't emit it.
             pre_media_restore.send(
                 sender=self.__class__,
-                filename=input_filename,
+                filename=signal_filename,
                 servername=self.servername,
                 storage=self.storage,
             )
@@ -155,7 +168,7 @@ class Command(BaseDbBackupCommand):
         # Send post_media_restore signal
         post_media_restore.send(
             sender=self.__class__,
-            filename=input_filename,
+            filename=signal_filename,
             servername=self.servername,
             storage=self.storage,
         )

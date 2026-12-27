@@ -8,7 +8,9 @@ import copy
 import gzip
 import json
 import logging
+import ntpath
 import os
+import posixpath
 import re
 import sys
 import tempfile
@@ -240,12 +242,18 @@ def encrypt_file(inputfile, filename):  # sourcery skip: extract-method
     try:
         filename = f"{filename}.gpg"
         # Contain the GPG output inside the temporary directory: strip absolute
-        # paths and ``..`` traversal, and create documented hierarchical
-        # subdirectories (e.g. '2026/05/') when missing.
-        safe_name = os.path.normpath(filename)
-        if os.path.isabs(safe_name) or safe_name.split(os.sep)[0] == "..":
-            safe_name = os.path.basename(safe_name)
-        filepath = os.path.join(tempdir, safe_name)
+        # paths, Windows drive/UNC prefixes (including drive-relative paths
+        # like ``D:file``), and ``..`` traversal, and create documented
+        # hierarchical subdirectories (e.g. '2026/05/') when missing. Return
+        # POSIX-style forward slashes so object-storage keys stay consistent
+        # across platforms.
+        drive, tail = ntpath.splitdrive(filename)
+        posix_tail = posixpath.normpath(tail.replace("\\", "/"))
+        if drive or posixpath.isabs(posix_tail) or posix_tail in (".", "..") or posix_tail.split("/")[0] == "..":
+            storage_name = posixpath.basename(posix_tail)
+        else:
+            storage_name = posix_tail
+        filepath = os.path.join(tempdir, *storage_name.split("/"))
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         mode = getattr(inputfile, "mode", "rb")
         if "b" not in mode:
@@ -259,7 +267,7 @@ def encrypt_file(inputfile, filename):  # sourcery skip: extract-method
             if not result:
                 msg = f"Encryption failed; status: {result.status}"
                 raise EncryptionError(msg)
-            return create_spooled_temporary_file(filepath), safe_name
+            return create_spooled_temporary_file(filepath), storage_name
         finally:
             if os.path.isfile(filepath):
                 os.remove(filepath)
@@ -469,6 +477,19 @@ def filename_to_datestring(filename, datefmt=None):
     return search.groups()[0] if search else None
 
 
+def _find_date_match(filename, datefmt=None):
+    """Return ``(datetime, match)`` for the rightmost valid date token in ``filename``."""
+    datefmt = datefmt or settings.DATE_FORMAT
+    regex = datefmt_to_regex(datefmt)
+    matches = list(regex.finditer(filename))
+    for match in reversed(matches):
+        try:
+            return datetime.strptime(match.group(1), datefmt), match
+        except ValueError:
+            continue
+    return None
+
+
 def filename_to_date(filename, datefmt=None):
     """
     Return a datetime from a file name.
@@ -480,15 +501,8 @@ def filename_to_date(filename, datefmt=None):
     :returns: Date guessed or nothing if no valid date found
     :rtype: ``datetime.datetime`` or ``NoneType``
     """
-    datefmt = datefmt or settings.DATE_FORMAT
-    regex = datefmt_to_regex(datefmt)
-    candidates = [match.groups()[0] for match in regex.finditer(filename)]
-    for datestring in reversed(candidates):
-        try:
-            return datetime.strptime(datestring, datefmt)
-        except ValueError:
-            continue
-    return None
+    found = _find_date_match(filename, datefmt)
+    return None if found is None else found[0]
 
 
 def normalize_database_name(database_name: str | os.PathLike[str]) -> str:

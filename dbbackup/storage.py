@@ -180,15 +180,11 @@ class Storage:
             if parts is None:
                 continue
             prefix, suffix = parts
-            tokens = self._extension_tokens(suffix)
-            if encrypted is not None and ("gpg" in tokens) != encrypted:
+            is_encrypted, is_compressed, is_media = self._classify_suffix(suffix)
+            if encrypted is not None and is_encrypted != encrypted:
                 continue
-            if compressed is not None and ("gz" in tokens) != compressed:
+            if compressed is not None and is_compressed != compressed:
                 continue
-            # Media backups use a "tar" extension token; checking tokens (not
-            # plain substrings) keeps hostnames such as "web.target.internal"
-            # from being misclassified.
-            is_media = "tar" in tokens
             if content_type == "media" and not is_media:
                 continue
             if content_type == "db" and is_media:
@@ -421,13 +417,17 @@ class Storage:
         fields = cls._filename_template_fields(template)
         if callable(template) or "servername" not in fields:
             return cls._matches_name_component(prefix, servername) if prefix else servername in name
-        database = database or None
-        cache_key = (is_media, database)
+        # Only pin ``databasename`` in the regex when ``database`` is a
+        # configured alias; partial database filters (e.g. ``listbackups -d``)
+        # still allow any database name containing the substring while matching
+        # ``servername`` at its template position.
+        template_database = database if database in django_settings.DATABASES else None
+        cache_key = (is_media, template_database)
         if cache_key not in regex_cache:
             try:
                 regex_cache[cache_key] = utils.filename_template_regex(
                     template,
-                    database_name=database,
+                    database_name=template_database,
                     servername=servername,
                     content_type="media" if is_media else "db",
                 )
@@ -441,54 +441,58 @@ class Storage:
     @staticmethod
     def _backup_filename_parts(filename):
         """
-        Split ``filename`` around the backup date embedded in its name.
+        Split ``filename`` around the rightmost valid backup date embedded in
+        its name.
 
         :param filename: A filename as listed by the storage backend.
 
         :returns: A ``(prefix, suffix)`` tuple where ``prefix`` is the part
-                  before the date token (the database and server names,
-                  without the hyphens separating them) and ``suffix`` is the
-                  extension part after the date token (starting with ``.``),
-                  or ``None`` when the filename does not embed a *valid*
-                  date -- e.g. unrelated files whose digits only resemble the
-                  configured date format.
+                  before the date token (without trailing hyphens) and
+                  ``suffix`` is the part after the date token, or ``None``
+                  when the filename does not embed a *valid* date -- e.g.
+                  unrelated files whose digits only resemble the configured
+                  date format.
         :rtype: ``tuple`` of ``str`` or ``None``
         """
-        datestring = utils.filename_to_datestring(filename)
-        if datestring is None:
+        found = utils._find_date_match(filename)
+        if found is None:
             return None
-        try:
-            parsed_date = utils.filename_to_date(filename)
-        except ValueError:
-            # Older utils contract: raises when the digits match the date
-            # format but are not a valid calendar date/time.
-            return None
-        if parsed_date is None:
-            # The digits match the date format but are not a valid calendar
-            # date/time (e.g. "2026-99-99-999999")
-            return None
-        # ``filename_to_datestring`` returns the leftmost regex match while
-        # ``filename_to_date`` may parse a different (rightmost valid)
-        # candidate; split around the token actually parsed so the
-        # prefix/suffix stay consistent with the validity check.
-        token = parsed_date.strftime(settings.DATE_FORMAT)
-        start = filename.find(token)
-        if start < 0:  # pragma: no cover - defensive: exotic DATE_FORMAT
-            token, start = datestring, filename.find(datestring)
-        if start < 0:  # pragma: no cover - defensive, datestring comes from filename
-            return None
-        return filename[:start].rstrip("-"), filename[start + len(token) :]
+        _parsed_date, match = found
+        return filename[: match.start(1)].rstrip("-"), filename[match.end(1) :]
 
     @staticmethod
     def _extension_tokens(suffix):
         """
         Return the dot-separated extension tokens of ``suffix``.
 
-        ``.db.gz.gpg`` becomes ``['db', 'gz', 'gpg']``; an empty suffix has
-        no tokens.
+        ``.db.gz.gpg`` becomes ``['db', 'gz', 'gpg']``; a suffix without a
+        dot has no extension tokens.
         """
-        extension = suffix.lstrip(".")
-        return extension.split(".") if extension else []
+        if "." not in suffix:
+            return []
+        return [token for token in suffix.split(".")[1:] if token]
+
+    @classmethod
+    def _classify_suffix(cls, suffix):
+        """
+        Classify ``(is_encrypted, is_compressed, is_media)`` from the trailing
+        extension chain of ``suffix``.
+
+        Peeling only trailing ``.gpg`` / ``.gz`` / ``.tar`` tokens avoids
+        misclassifying dotted server names placed after ``{datetime}`` in
+        custom filename templates (e.g. ``web.tar.internal.psql``).
+        """
+        tokens = cls._extension_tokens(suffix)
+        is_encrypted = False
+        is_compressed = False
+        while tokens and tokens[-1] in ("gpg", "gz"):
+            ext = tokens.pop()
+            if ext == "gpg":
+                is_encrypted = True
+            elif ext == "gz":
+                is_compressed = True
+        is_media = bool(tokens and tokens[-1] == "tar")
+        return is_encrypted, is_compressed, is_media
 
     @staticmethod
     def _matches_name_component(prefix, value):

@@ -160,6 +160,46 @@ class MediabackupSymlinkTest(TestCase):
         with tarfile.open(out_path) as tf:
             self.assertIn("real.txt", tf.getnames())
 
+    def test_diamond_symlink_is_not_falsely_skipped_as_cycle(self):
+        if os.name == "nt":
+            self.skipTest("Symlink creation requires elevated privileges on Windows")
+        tmp = tempfile.mkdtemp(prefix="test-mediabackup-diamond-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        media_root = os.path.join(tmp, "media_root")
+        os.makedirs(os.path.join(media_root, "common"))
+        os.makedirs(os.path.join(media_root, "dir_a"))
+        with open(os.path.join(media_root, "common", "shared.txt"), "w") as fd:
+            fd.write("shared")
+        os.symlink(os.path.join("..", "common"), os.path.join(media_root, "dir_a", "link"))
+
+        out_path = os.path.join(tmp, "backup.tar")
+        with override_settings(MEDIA_ROOT=media_root):
+            call_command("mediabackup", "-O", out_path, "--noinput", verbosity=0)
+
+        import tarfile
+
+        with tarfile.open(out_path) as tf:
+            names = set(tf.getnames())
+            self.assertIn(os.path.join("common", "shared.txt"), names)
+            self.assertIn(os.path.join("dir_a", "link", "shared.txt"), names)
+
+    def test_explore_storage_handles_non_local_storage_without_realpath(self):
+        class RemoteLikeStorage:
+            location = "nonexistent-remote-prefix"
+
+            def listdir(self, path):
+                if path == "":
+                    return (["sub"], ["a.txt"])
+                if path == "sub":
+                    return ([], ["b.txt"])
+                return ([], [])
+
+        command = DbbackupCommand()
+        command.media_storage = RemoteLikeStorage()
+        with mock.patch("os.path.realpath", side_effect=AssertionError("realpath must not run for remote storage")):
+            found = list(command._explore_storage())
+        self.assertEqual(sorted(found), ["a.txt", os.path.join("sub", "b.txt")])
+
 
 class MediabackupEncryptFilenameTest(TestCase):
     def setUp(self):
@@ -283,3 +323,46 @@ class MediabackupFileHandleTest(TestCase):
 
         self.assertEqual(backup_leaks, [])
         self.assertEqual(restore_leaks, [])
+
+    def test_backup_closes_tarball_after_encrypt_and_local_write(self):
+        tmp = tempfile.mkdtemp(prefix="test-mediabackup-tarball-close-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        media_root = os.path.join(tmp, "media_root")
+        os.makedirs(media_root)
+        with open(os.path.join(media_root, "f.txt"), "w") as fd:
+            fd.write("payload")
+        out_path = os.path.join(tmp, "out.tar.gpg")
+
+        command = DbbackupCommand()
+        command.servername = None
+        command.storage = get_storage()
+        command.stdout = DEV_NULL
+        command.compress = False
+        command.encrypt = True
+        command.path = out_path
+        command.filename = None
+        command.media_storage = FileSystemStorage(location=media_root)
+
+        captured = {}
+        real_create_tar = command._create_tar
+
+        def spy_create_tar(name):
+            tarball = real_create_tar(name)
+            captured["raw"] = tarball
+            return tarball
+
+        def fake_encrypt(inputfile, name):
+            enc = tempfile.SpooledTemporaryFile()
+            enc.write(b"ENCRYPTED")
+            enc.seek(0)
+            captured["enc"] = enc
+            return enc, f"{name}.gpg"
+
+        with (
+            mock.patch.object(command, "_create_tar", side_effect=spy_create_tar),
+            mock.patch("dbbackup.utils.encrypt_file", side_effect=fake_encrypt),
+        ):
+            command.backup_mediafiles()
+
+        self.assertTrue(captured["raw"].closed)
+        self.assertTrue(captured["enc"].closed)

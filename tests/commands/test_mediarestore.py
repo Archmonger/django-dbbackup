@@ -14,8 +14,8 @@ from django.core.files.storage import FileSystemStorage
 from django.core.management import call_command
 from django.test import TestCase, override_settings
 
-from dbbackup.management.commands.mediarestore import Command
-from dbbackup.signals import pre_media_restore
+from dbbackup.management.commands.mediarestore import Command, is_safe_media_path, normalize_media_path
+from dbbackup.signals import post_media_restore, pre_media_restore
 
 
 class MediarestoreCommandTest(TestCase):
@@ -284,3 +284,50 @@ class MediarestoreMemberSafetyTest(TestCase):
             call_command("mediarestore", "-I", tar_path, verbosity=0)
         self.assertEqual(ctx.exception.code, 0)
         self.assertNotIn("pre", events)
+
+    def test_dot_slash_prefixed_members_are_restored_and_drive_paths_rejected(self):
+        self.assertEqual(normalize_media_path("./sub/file.txt"), "sub/file.txt")
+        self.assertTrue(is_safe_media_path(normalize_media_path("./sub/file.txt")))
+        for unsafe in (".", "./", "./.", "./../secret.txt", "C:evil.txt", "D:sub/evil.txt", r"C:\evil.txt"):
+            self.assertFalse(is_safe_media_path(normalize_media_path(unsafe)), unsafe)
+
+        tar_path = os.path.join(self.tmp, "dot_slash.tar")
+        _make_tar(
+            tar_path,
+            [
+                ("./nested/hello.txt", tarfile.REGTYPE, b"HELLO", None),
+                ("C:evil.txt", tarfile.REGTYPE, b"EVIL", None),
+            ],
+        )
+        self._restore(tar_path)
+        restored = os.path.join(self.media_root, "nested", "hello.txt")
+        self.assertTrue(os.path.exists(restored))
+        with open(restored) as fd:
+            self.assertEqual(fd.read(), "HELLO")
+        self.assertFalse(os.path.exists(os.path.join(self.media_root, "C:evil.txt")))
+
+    def test_pre_and_post_signals_preserve_original_filename_when_uncompressing(self):
+        tar_buf = BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+            ti = tarfile.TarInfo("doc.txt")
+            ti.size = 2
+            tf.addfile(ti, BytesIO(b"ok"))
+        gz_path = os.path.join(self.tmp, "host-2026-01-01-120000.tar.gz")
+        with gzip.open(gz_path, "wb") as gz:
+            gz.write(tar_buf.getvalue())
+
+        events = []
+
+        def on_pre(sender, filename, **kwargs):
+            events.append(("pre", filename))
+
+        def on_post(sender, filename, **kwargs):
+            events.append(("post", filename))
+
+        pre_media_restore.connect(on_pre)
+        post_media_restore.connect(on_post)
+        self.addCleanup(pre_media_restore.disconnect, on_pre)
+        self.addCleanup(post_media_restore.disconnect, on_post)
+
+        self._restore(gz_path, "--uncompress")
+        self.assertEqual(events, [("pre", gz_path), ("post", gz_path)])
