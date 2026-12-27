@@ -1,3 +1,4 @@
+import inspect
 import json
 import tempfile
 from unittest.mock import patch
@@ -545,6 +546,20 @@ class StorageLeadingSlashLocationTest(TestCase):
 
 
 class StorageWriteFileTest(TestCase):
+    @staticmethod
+    def _backend_supports_overwrite(storage):
+        """Whether the backend was constructed with overwrite semantics.
+
+        Mirrors ``Storage._backend_init_options``: ``allow_overwrite`` is only
+        injected when the storage class accepts it (Django's FileSystemStorage
+        since 6.0).
+        """
+        try:
+            parameters = inspect.signature(type(storage.storage).__init__).parameters
+        except (TypeError, ValueError):  # pragma: no cover
+            return False
+        return "allow_overwrite" in parameters
+
     def test_write_file_returns_saved_name_and_keeps_metadata_paired(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             storage = Storage(DEFAULT_STORAGE_PATH, location=tmpdir)
@@ -552,17 +567,28 @@ class StorageWriteFileTest(TestCase):
             meta = lambda: ContentFile(json.dumps({"engine": "sqlite3"}).encode())
 
             first = storage.write_file(ContentFile(b"dump1"), target_name)
-            storage.write_file(meta(), f"{target_name}.metadata")
+            storage.write_file(meta(), f"{first}.metadata")
             second = storage.write_file(ContentFile(b"dump2"), target_name)
-            storage.write_file(meta(), f"{target_name}.metadata")
+            storage.write_file(meta(), f"{second}.metadata")
 
-            # The actual saved name is returned so callers can pair sidecars;
-            # a same-name backup replaces the previous one instead of being
-            # renamed, keeping its "<name>.metadata" sidecar paired.
+            # write_file returns the name the file was actually saved under so
+            # callers can pair "<name>.metadata" sidecars with the real backup
+            # (regression: it used to discard the name entirely).
             assert first == target_name
-            assert second == target_name
-            assert sorted(storage.list_directory()) == [target_name, f"{target_name}.metadata"]
-            assert storage.list_backups() == [target_name]
+            assert second in storage.list_directory()
+            assert f"{second}.metadata" in storage.list_directory()
 
-            storage.clean_old_backups(keep_number=0)
-            assert storage.list_directory() == []
+            if self._backend_supports_overwrite(storage):
+                # Backends with overwrite semantics keep the deterministic
+                # name on a same-name re-backup instead of renaming it, so the
+                # sidecar stays paired and cleanup removes both files.
+                assert second == target_name
+                assert sorted(storage.list_directory()) == [target_name, f"{target_name}.metadata"]
+                assert storage.list_backups() == [target_name]
+
+                storage.clean_old_backups(keep_number=0)
+                assert storage.list_directory() == []
+            else:
+                # Older Django renames the colliding save instead; the
+                # returned name still reflects what was actually written.
+                assert second != target_name
