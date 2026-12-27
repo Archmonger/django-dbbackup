@@ -224,7 +224,7 @@ Are<span class=w> </span>you<span class=w> </span>sure<span class=w> </span>you<
 <span class=go>  --skip-checks         Skip system checks.</span>
 </code></pre></div> <h2 id=listbackups>listbackups<a class=headerlink href=#listbackups title="Permanent link">&para;</a></h2> <p>This command lists backups filtered by type (<code>'media'</code> or <code>'db'</code>), compression, or encryption.</p> <h3 id=options_4>Options<a class=headerlink href=#options_4 title="Permanent link">&para;</a></h3> <div class=highlight><pre><span></span><code><span class=gp>$ </span>python<span class=w> </span>manage.py<span class=w> </span>listbackups<span class=w> </span>--help
 <span class=go>usage: manage.py listbackups [-h] [--noinput] [-q] [-d DATABASE] [-z] [-Z]</span>
-<span class=go>                             [-e] [-E] [-c CONTENT_TYPE] [--version]</span>
+<span class=go>                             [-e] [-E] [-c {db,media}] [--version]</span>
 <span class=go>                             [-v {0,1,2,3}] [--settings SETTINGS]</span>
 <span class=go>                             [--pythonpath PYTHONPATH] [--traceback]</span>
 <span class=go>                             [--no-color] [--force-color] [--skip-checks]</span>
@@ -240,7 +240,7 @@ Are<span class=w> </span>you<span class=w> </span>sure<span class=w> </span>you<
 <span class=go>  -Z, --not-compressed  Exclude compressed</span>
 <span class=go>  -e, --encrypted       Exclude non-encrypted</span>
 <span class=go>  -E, --not-encrypted   Exclude encrypted</span>
-<span class=go>  -c CONTENT_TYPE, --content-type CONTENT_TYPE</span>
+<span class=go>  -c {db,media}, --content-type {db,media}</span>
 <span class=go>                        Filter by content type 'db' or 'media'</span>
 <span class=go>  --version             Show program's version number and exit.</span>
 <span class=go>  -v {0,1,2,3}, --verbosity {0,1,2,3}</span>
