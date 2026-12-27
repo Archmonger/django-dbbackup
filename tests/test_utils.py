@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from io import StringIO
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 
 import django
@@ -782,3 +782,11 @@ class FilenameGeneratePathlikeTest(TestCase):
         )
         assert "db" in filename
         assert "/" not in filename
+
+    def test_windows_pathlike_database_name(self):
+        database_name = PureWindowsPath(r"C:\Users\mark\myapp.sqlite3")
+        filename = utils.filename_generate(extension="dump", database_name=database_name, servername="host")
+        assert "myapp" in filename
+        assert "\\" not in filename
+        assert ":" not in filename
+        assert utils.normalize_database_name(r"C:\Users\mark\myapp.sqlite3") == "myapp"

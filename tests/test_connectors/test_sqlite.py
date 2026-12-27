@@ -447,6 +447,26 @@ class SqliteConnectorRegressionTest(TestCase):
 
         assert "CREATE UNIQUE INDEX IF NOT EXISTS" in dump_sql
 
+    def test_create_table_ddl_roundtrips_when_newlines_or_comments_separate_tokens(self):
+        """Flattening must not glue tokens together when a newline or comment
+        is the only whitespace between them."""
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "CREATE TABLE t_tight (\nid INTEGER--pk comment\nPRIMARY KEY,\nval TEXT/* type comment */NOT NULL\n)"
+            )
+            cursor.execute("INSERT INTO t_tight VALUES (1, 'hi')")
+
+        dump_sql = SqliteConnector().create_dump().read().decode("utf-8")
+
+        fresh, errors = self._restore_into_fresh_db(dump_sql)
+        try:
+            assert not errors, f"Restore errors from glued DDL tokens: {errors}"
+            val_col = next(col for col in fresh.execute("PRAGMA table_info(t_tight)") if col[1] == "val")
+            assert val_col[2] == "TEXT" and val_col[3] == 1, f"Tightly packed column corrupted: {val_col!r}"
+            assert fresh.execute("SELECT * FROM t_tight").fetchall() == [(1, "hi")]
+        finally:
+            fresh.close()
+
     def test_fts5_virtual_table_roundtrip_preserves_rows_and_integrity(self):
         """Shadow tables must not be dumped, and the virtual table's rowids
         must be preserved so restore neither duplicates rows nor corrupts the
@@ -477,6 +497,22 @@ class SqliteConnectorRegressionTest(TestCase):
             assert restored_rows == orig_rows
             # Raises DatabaseError when the FTS index is corrupt.
             fresh.execute("INSERT INTO fts_docs_reg(fts_docs_reg) VALUES('integrity-check')")
+        finally:
+            fresh.close()
+
+    def test_ordinary_table_with_virtual_table_prefix_is_not_skipped_as_shadow(self):
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE VIRTUAL TABLE fts_shadow_reg USING fts5(title)")
+            cursor.execute("CREATE TABLE fts_shadow_reg_archive (id INTEGER PRIMARY KEY, note TEXT)")
+            cursor.execute("INSERT INTO fts_shadow_reg VALUES ('indexed')")
+            cursor.execute("INSERT INTO fts_shadow_reg_archive VALUES (1, 'kept')")
+
+        dump_sql = SqliteConnector().create_dump().read().decode("utf-8")
+
+        fresh, errors = self._restore_into_fresh_db(dump_sql)
+        try:
+            assert not errors, errors
+            assert fresh.execute("SELECT * FROM fts_shadow_reg_archive").fetchall() == [(1, "kept")]
         finally:
             fresh.close()
 
@@ -524,6 +560,43 @@ class SqliteConnectorRegressionTest(TestCase):
             tables = {r[0] for r in fresh.execute("SELECT name FROM sqlite_master")}
             assert "kept_table_reg" in tables
             assert "excluded_table_reg" not in tables
+        finally:
+            fresh.close()
+
+    def test_exclude_skips_triggers_and_views_referencing_excluded_tables(self):
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE kept_refs_reg (id INTEGER PRIMARY KEY, val TEXT)")
+            cursor.execute("CREATE TABLE excluded_refs_reg (id INTEGER PRIMARY KEY, val TEXT)")
+            cursor.execute(
+                "CREATE TRIGGER trg_kept_refs_reg AFTER INSERT ON kept_refs_reg BEGIN "
+                "INSERT INTO excluded_refs_reg(val) VALUES (NEW.val); END"
+            )
+            cursor.execute("CREATE VIEW view_referencing_excluded_reg AS SELECT * FROM excluded_refs_reg")
+            cursor.execute(
+                "CREATE VIEW view_with_literal_reg AS SELECT 'excluded_refs_reg' AS note, id FROM kept_refs_reg"
+            )
+            cursor.execute(
+                "CREATE TRIGGER trg_literal_reg AFTER INSERT ON kept_refs_reg BEGIN "
+                "-- excluded_refs_reg in a comment\n"
+                "SELECT 'excluded_refs_reg'; END"
+            )
+
+        connector = SqliteConnector()
+        connector.exclude = ["excluded_refs_reg"]
+        dump_sql = connector.create_dump().read().decode("utf-8")
+
+        assert "CREATE TRIGGER trg_kept_refs_reg" not in dump_sql
+        assert "CREATE VIEW view_referencing_excluded_reg" not in dump_sql
+        assert "CREATE VIEW IF NOT EXISTS view_with_literal_reg" in dump_sql
+        assert "CREATE TRIGGER IF NOT EXISTS trg_literal_reg" in dump_sql
+        fresh, errors = self._restore_into_fresh_db(dump_sql)
+        try:
+            assert not errors, errors
+            names = {r[0] for r in fresh.execute("SELECT name FROM sqlite_master WHERE type IN ('view', 'trigger')")}
+            assert "view_with_literal_reg" in names
+            assert "trg_literal_reg" in names
+            assert "trg_kept_refs_reg" not in names
+            assert "view_referencing_excluded_reg" not in names
         finally:
             fresh.close()
 

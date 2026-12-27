@@ -231,14 +231,19 @@ class Command(BaseDbBackupCommand):
             # would break storage that re-reads the saved content (and the
             # in-memory test storage double); real backends consume the
             # content synchronously but may keep a reference to it.
+            saved_filename = self.write_to_storage(outputfile, filename)
+            if isinstance(saved_filename, str) and saved_filename:
+                filename = saved_filename
             signal_filename = filename
-            self.write_to_storage(outputfile, filename)
             self._save_metadata(filename)
         elif self.path.startswith("s3://"):
             # Handle S3 URIs through storage backend
-            signal_filename = self.path
-            self.write_to_storage(outputfile, self.path)
-            self._save_metadata(self.path)
+            saved_filename = self.write_to_storage(outputfile, self.path)
+            if isinstance(saved_filename, str) and saved_filename:
+                signal_filename = saved_filename
+            else:
+                signal_filename = self.path
+            self._save_metadata(signal_filename)
         else:
             signal_filename = self.path
             self.write_local_file(outputfile, self.path)

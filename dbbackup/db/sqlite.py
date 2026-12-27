@@ -1,6 +1,5 @@
 import contextlib
 import os
-import re
 import sqlite3
 import warnings
 from io import BytesIO
@@ -40,9 +39,10 @@ class SqliteConnector(BaseDBConnector):
         """Collapse a CREATE TABLE statement to a single line.
 
         Newlines are removed only OUTSIDE string literals, quoted identifiers
-        and comments, and comments are dropped. A blind ``replace`` would glue
-        tokens together (``TEXT\\n    NOT NULL`` -> ``TEXTNOT NULL``) or let a
-        ``-- comment`` swallow the closing parenthesis, corrupting the schema.
+        and comments, and comments are replaced by whitespace. A blind
+        ``replace`` would glue tokens together (``TEXT\\n    NOT NULL`` ->
+        ``TEXTNOT NULL``) or let a ``-- comment`` swallow the closing
+        parenthesis, corrupting the schema.
         """
         out = []
         i = 0
@@ -83,18 +83,49 @@ class SqliteConnector(BaseDBConnector):
                     out.append(sql[i])
                     i += 1
                 continue
+            if ch == "`":
+                out.append(ch)
+                i += 1
+                # Backtick-quoted identifier: `` is an escaped backtick.
+                while i < n:
+                    if sql[i] == "`":
+                        out.append("`")
+                        i += 1
+                        if i < n and sql[i] == "`":
+                            out.append("`")
+                            i += 1
+                            continue
+                        break
+                    out.append(sql[i])
+                    i += 1
+                continue
+            if ch == "[":
+                out.append(ch)
+                i += 1
+                # Bracket-quoted identifier: runs until the closing ].
+                while i < n:
+                    out.append(sql[i])
+                    if sql[i] == "]":
+                        i += 1
+                        break
+                    i += 1
+                continue
             if ch == "-" and nxt == "-":
-                # Line comment: drop it entirely (up to but excluding newline).
+                # Line comment: drop the comment; the newline is replaced by a
+                # space below so tokens on either side stay separated.
                 j = sql.find("\n", i)
                 i = n if j == -1 else j
                 continue
             if ch == "/" and nxt == "*":
-                # Block comment: drop it entirely.
+                # Block comment: drop it and keep a space so it still acts as
+                # a token separator (``INTEGER/*c*/NOT NULL``).
                 j = sql.find("*/", i + 2)
                 i = n if j == -1 else j + 2
+                out.append(" ")
                 continue
-            if ch == "\n":
-                i += 1  # drop the newline; surrounding spaces keep tokens apart
+            if ch in "\r\n":
+                out.append(" ")
+                i += 1
                 continue
             out.append(ch)
             i += 1
@@ -136,6 +167,7 @@ class SqliteConnector(BaseDBConnector):
 
     def _write_dump(self, fileobj):
         cursor = self.connection.cursor()
+        shadow_tables = self._shadow_tables(cursor)
         cursor.execute(DUMP_TABLES)
         tables = cursor.fetchall()
 
@@ -146,6 +178,8 @@ class SqliteConnector(BaseDBConnector):
         virtual_tables = [name for name, _, sql in tables if self._is_virtual_table_sql(sql)]
 
         def is_shadow_table(name):
+            if shadow_tables is not None:
+                return name in shadow_tables
             return any(name != vt and name.startswith(f"{vt}_") for vt in virtual_tables)
 
         kept = [
@@ -197,7 +231,7 @@ class SqliteConnector(BaseDBConnector):
             # "no such table" on restore.
             if tbl_name.startswith("sqlite_") or tbl_name in self.exclude or is_shadow_table(tbl_name):
                 continue
-            if _type == "view" and any(re.search(rf"\b{re.escape(excluded)}\b", sql) for excluded in self.exclude):
+            if _type in ("view", "trigger") and self._references_excluded_table(sql):
                 continue
             if sql.startswith("CREATE UNIQUE INDEX"):
                 sql = sql.replace("CREATE UNIQUE INDEX", "CREATE UNIQUE INDEX IF NOT EXISTS", 1)
@@ -209,6 +243,101 @@ class SqliteConnector(BaseDBConnector):
                 sql = sql.replace("CREATE VIEW", "CREATE VIEW IF NOT EXISTS", 1)
             fileobj.write(f"{sql};\n".encode())
         cursor.close()
+
+    @staticmethod
+    def _shadow_tables(cursor):
+        """Return names SQLite marks as virtual-table shadow tables.
+
+        ``PRAGMA table_list`` distinguishes shadow tables from ordinary tables
+        that merely share a virtual table's name prefix. Return ``None`` on
+        SQLite versions that do not support the pragma so the caller can fall
+        back to the historical prefix heuristic.
+        """
+        try:
+            cursor.execute("PRAGMA table_list")
+        except OperationalError:
+            return None
+        return {row[1] for row in cursor.fetchall() if len(row) >= 3 and row[2] == "shadow"}
+
+    @staticmethod
+    def _iter_sql_identifiers(sql):
+        """Yield identifiers from SQL, ignoring string literals and comments."""
+        i = 0
+        n = len(sql)
+        while i < n:
+            ch = sql[i]
+            nxt = sql[i + 1] if i + 1 < n else ""
+            if ch == "'":
+                # Single-quoted string literal: '' escapes a quote.
+                i += 1
+                while i < n:
+                    if sql[i] == "'":
+                        i += 1
+                        if i < n and sql[i] == "'":
+                            i += 1
+                            continue
+                        break
+                    i += 1
+                continue
+            if ch == '"':
+                # Double-quoted identifier: "" escapes a quote.
+                i += 1
+                chars = []
+                while i < n:
+                    if sql[i] == '"':
+                        i += 1
+                        if i < n and sql[i] == '"':
+                            chars.append('"')
+                            i += 1
+                            continue
+                        break
+                    chars.append(sql[i])
+                    i += 1
+                yield "".join(chars)
+                continue
+            if ch == "`":
+                # Backtick-quoted identifier: `` escapes a backtick.
+                i += 1
+                chars = []
+                while i < n:
+                    if sql[i] == "`":
+                        i += 1
+                        if i < n and sql[i] == "`":
+                            chars.append("`")
+                            i += 1
+                            continue
+                        break
+                    chars.append(sql[i])
+                    i += 1
+                yield "".join(chars)
+                continue
+            if ch == "[":
+                i += 1
+                start = i
+                while i < n and sql[i] != "]":
+                    i += 1
+                yield sql[start:i]
+                i += 1 if i < n else 0
+                continue
+            if ch == "-" and nxt == "-":
+                j = sql.find("\n", i)
+                i = n if j == -1 else j + 1
+                continue
+            if ch == "/" and nxt == "*":
+                j = sql.find("*/", i + 2)
+                i = n if j == -1 else j + 2
+                continue
+            if ch.isalnum() or ch in "_$":
+                start = i
+                while i < n and (sql[i].isalnum() or sql[i] in "_$"):
+                    i += 1
+                yield sql[start:i]
+                continue
+            i += 1
+
+    def _references_excluded_table(self, sql):
+        excluded_names = {name.casefold() for name in self.exclude}
+        return any(identifier.casefold() in excluded_names for identifier in self._iter_sql_identifiers(sql))
 
     def create_dump(self):
         if not self.connection.is_usable():

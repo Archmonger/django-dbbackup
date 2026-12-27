@@ -450,6 +450,41 @@ class StorageNameComponentFilterTest(TestCase):
             "billing-web1-2026-01-03-120000.psql"
         ]
 
+    def test_servername_filter_supports_custom_template_positions(self):
+        HANDLED_FILES["written_files"] = [
+            ("app-2026-01-01-120000-web1.psql", None),
+            ("app-2026-01-01-120000-web10.psql", None),
+            ("app-2026-01-01-120000-other.psql", None),
+        ]
+        with (
+            patch("dbbackup.settings.FILENAME_TEMPLATE", "{databasename}-{datetime}-{servername}.{extension}"),
+            patch.dict("django.conf.settings.DATABASES", {"app": {}}, clear=True),
+        ):
+            assert self.storage.list_backups(content_type="db", database="app", servername="web1") == [
+                "app-2026-01-01-120000-web1.psql"
+            ]
+
+    def test_media_servername_filter_supports_custom_template_positions(self):
+        HANDLED_FILES["written_files"] = [
+            ("2026-01-01-120000-web1.tar", None),
+            ("2026-01-01-120000-web10.tar", None),
+            ("2026-01-01-120000-other.tar", None),
+        ]
+        with patch("dbbackup.settings.MEDIA_FILENAME_TEMPLATE", "{datetime}-{servername}.{extension}"):
+            assert self.storage.list_backups(content_type="media", servername="web1") == ["2026-01-01-120000-web1.tar"]
+
+    def test_servername_filter_custom_template_without_database_filter(self):
+        HANDLED_FILES["written_files"] = [
+            ("app-2026-01-01-120000-web1.psql", None),
+            ("app-2026-01-01-120000-web10.psql", None),
+            ("billing-2026-01-01-120000-web1.psql", None),
+        ]
+        with patch("dbbackup.settings.FILENAME_TEMPLATE", "{databasename}-{datetime}-{servername}.{extension}"):
+            assert self.storage.list_backups(content_type="db", servername="web1") == [
+                "app-2026-01-01-120000-web1.psql",
+                "billing-2026-01-01-120000-web1.psql",
+            ]
+
     def test_clean_does_not_delete_other_database_backup(self):
         with patch.dict("django.conf.settings.DATABASES", {"app": {}, "app_analytics": {}}, clear=True):
             self.storage.clean_old_backups(content_type="db", database="app", keep_number=1)

@@ -101,6 +101,20 @@ class MediabackupBackupMediafilesTest(TestCase):
             # Verify no files were written to local storage
             assert len(HANDLED_FILES["written_files"]) == 0
 
+    def test_post_media_backup_signal_uses_actual_saved_name(self):
+        received = []
+
+        def handler(sender, filename, **kwargs):
+            received.append(filename)
+
+        post_media_backup.connect(handler)
+        try:
+            with mock.patch.object(self.command, "write_to_storage", return_value="renamed.tar"):
+                self.command.backup_mediafiles()
+        finally:
+            post_media_backup.disconnect(handler)
+        assert received == ["renamed.tar"]
+
 
 class TrackingFileSystemStorage(FileSystemStorage):
     """FileSystemStorage that records every file object it opens."""
@@ -198,7 +212,7 @@ class MediabackupSignalFilenameTest(TestCase):
             post_media_backup.disconnect(handler)
 
         self.assertTrue(os.path.exists(out_path))
-        self.assertEqual(received, [os.path.basename(out_path)])
+        self.assertEqual(received, [out_path])
 
 
 class MediabackupFileHandleTest(TestCase):

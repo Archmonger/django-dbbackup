@@ -496,8 +496,12 @@ def normalize_database_name(database_name: str | os.PathLike[str]) -> str:
     if database_name:
         # Accept pathlib.Path (Django 3.1+ uses it for SQLite database NAME).
         database_name = os.fspath(database_name)
+    # Treat both POSIX and Windows separators as path separators regardless
+    # of the host OS (e.g. a Windows path in settings on a Linux host, or
+    # PureWindowsPath).
+    database_name = database_name.replace("\\", "/")
     if "/" in database_name:
-        database_name = os.path.basename(database_name)
+        database_name = database_name.rsplit("/", 1)[-1]
     if "." in database_name:
         database_name = database_name.split(".")[0]
     return database_name
@@ -557,17 +561,65 @@ def database_filename_regex(database_name: str, servername: str | None = None) -
     :param servername: Name of the server that created the backup (empty string matches an empty
                        hostname; ``None`` matches any non-empty server name)
     """
+    return filename_template_regex(
+        settings.FILENAME_TEMPLATE,
+        database_name=database_name,
+        servername=servername,
+        content_type="db",
+    )
+
+
+def filename_template_regex(
+    template: str,
+    database_name: str | None = None,
+    servername: str | None = None,
+    content_type: str = "db",
+) -> re.Pattern[str]:
+    """
+    Compile a regex matching filenames generated from a filename template.
+
+    ``None`` parameters are wildcards for the corresponding template field.
+    ``database_name`` is normalized symmetrically with :func:`filename_generate`.
+    """
     date_pattern = REG_FILENAME_CLEAN.sub("-", datefmt_to_regex(settings.DATE_FORMAT).pattern)
     params = {
         "servername": "\0" if servername is None else servername,
         "datetime": "\x01",
-        "databasename": normalize_database_name(database_name),
+        "databasename": "\0" if database_name is None else normalize_database_name(database_name),
         "extension": "\0",
-        "content_type": "db",
+        "content_type": content_type,
     }
-    rendered = settings.FILENAME_TEMPLATE.format(**params)
+    rendered = template.format(**params)
     rendered = REG_FILENAME_CLEAN.sub("-", rendered).removeprefix("-")
-    parts = [".+".join(map(re.escape, chunk.split("\0"))) for chunk in rendered.split("\x01")]
+
+    def chunk_regex(chunk, at_start):
+        pieces = chunk.split("\0")
+        adjusted = list(pieces)
+        wildcards = []
+        for index in range(len(pieces) - 1):
+            left = adjusted[index]
+            right = adjusted[index + 1]
+            if left.endswith("-") and right.startswith("-"):
+                # An empty wildcard between two hyphens is collapsed to one
+                # hyphen by filename_generate(); accept both forms while
+                # keeping the component boundaries intact.
+                adjusted[index + 1] = right[1:]
+                wildcards.append("(?:.*-)?")
+            elif at_start and index == 0 and not left and right.startswith("-"):
+                # An empty leading field causes the leading separator to be
+                # stripped by removeprefix("-") in filename_generate().
+                adjusted[index + 1] = right[1:]
+                wildcards.append("(?:.*-)?")
+            else:
+                wildcards.append(".*")
+        parts = []
+        for index, piece in enumerate(adjusted):
+            parts.append(re.escape(piece))
+            if index < len(wildcards):
+                parts.append(wildcards[index])
+        return "".join(parts)
+
+    parts = [chunk_regex(chunk, index == 0) for index, chunk in enumerate(rendered.split("\x01"))]
     return re.compile(date_pattern.join(parts))
 
 

@@ -171,6 +171,7 @@ class Storage:
         # unrelated files in the same directory (including ones whose digits
         # only resemble the date format) are ignored.
         files = []
+        servername_regex_cache = {}
         for name in self.list_directory():
             # Exclude metadata files
             if name.endswith(".metadata"):
@@ -194,8 +195,8 @@ class Storage:
                 continue
             if database and database not in name:
                 continue
-            if servername and (
-                not self._matches_name_component(prefix, servername) if prefix else servername not in name
+            if servername and not self._matches_servername_filter(
+                name, prefix, servername, is_media, database, servername_regex_cache
             ):
                 continue
             files.append(name)
@@ -404,6 +405,38 @@ class Storage:
             if not excluded:
                 filtered.append(filename)
         return filtered
+
+    @staticmethod
+    def _filename_template_fields(template):
+        if callable(template):
+            return set()
+        try:
+            return {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
+        except ValueError:
+            return set()
+
+    @classmethod
+    def _matches_servername_filter(cls, name, prefix, servername, is_media, database, regex_cache):
+        template = settings.MEDIA_FILENAME_TEMPLATE if is_media else settings.FILENAME_TEMPLATE
+        fields = cls._filename_template_fields(template)
+        if callable(template) or "servername" not in fields:
+            return cls._matches_name_component(prefix, servername) if prefix else servername in name
+        database = database or None
+        cache_key = (is_media, database)
+        if cache_key not in regex_cache:
+            try:
+                regex_cache[cache_key] = utils.filename_template_regex(
+                    template,
+                    database_name=database,
+                    servername=servername,
+                    content_type="media" if is_media else "db",
+                )
+            except (KeyError, IndexError, ValueError):
+                regex_cache[cache_key] = None
+        regex = regex_cache[cache_key]
+        if regex is None:
+            return cls._matches_name_component(prefix, servername) if prefix else servername in name
+        return bool(regex.fullmatch(name))
 
     @staticmethod
     def _backup_filename_parts(filename):

@@ -138,13 +138,18 @@ class Command(BaseDbBackupCommand):
         self.logger.debug("Backup size: %s", utils.handle_size(tarball))
         # Store backup
         tarball.seek(0)
+        signal_filename = filename
         if self.path is None:
-            self.write_to_storage(tarball, filename)
+            saved_filename = self.write_to_storage(tarball, filename)
+            if isinstance(saved_filename, str) and saved_filename:
+                signal_filename = saved_filename
         elif self.path.startswith("s3://"):
             # Handle S3 URIs through storage backend
-            self.write_to_storage(tarball, self.path)
+            saved_filename = self.write_to_storage(tarball, self.path)
+            signal_filename = saved_filename if isinstance(saved_filename, str) and saved_filename else self.path
         else:
             self.write_local_file(tarball, self.path)
+            signal_filename = self.path
         # NOTE: the spooled tarball is intentionally left for the tempfile
         # finalizer/GC to release: storage backends keep a reference to it
         # (e.g. tests' fake storage and real backends that wrap it), and
@@ -152,12 +157,6 @@ class Command(BaseDbBackupCommand):
 
         # Send post_media_backup signal with the location actually written,
         # not the auto-generated storage name.
-        if self.path is None:
-            signal_filename = filename
-        elif self.path.startswith("s3://"):
-            signal_filename = self.path
-        else:
-            signal_filename = os.path.basename(self.path)
         post_media_backup.send(
             sender=self.__class__,
             filename=signal_filename,

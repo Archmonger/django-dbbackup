@@ -311,6 +311,32 @@ class DbbackupCommandHandleTest(TestCase):
         stored_name = HANDLED_FILES["written_files"][0][0]
         assert mock_post_send.call_args.kwargs["filename"] == stored_name
 
+    @patch("dbbackup.management.commands.dbbackup.post_backup.send")
+    @patch("dbbackup.management.commands._base.BaseDbBackupCommand.write_to_storage")
+    def test_storage_renamed_backup_pairs_metadata_and_signal_with_saved_name(
+        self, mock_write_to_storage, mock_post_send, *args
+    ):
+        mock_write_to_storage.side_effect = ["actual-backup.psql", "actual-backup.psql.metadata"]
+        self.command._save_new_backup(TEST_DATABASE)
+
+        assert mock_write_to_storage.call_args_list[1].args[1] == "actual-backup.psql.metadata"
+        assert mock_post_send.call_args.kwargs["filename"] == "actual-backup.psql"
+
+    @patch("dbbackup.management.commands.dbbackup.post_backup.send")
+    @patch("dbbackup.management.commands._base.BaseDbBackupCommand.write_to_storage")
+    def test_s3_renamed_backup_pairs_metadata_and_signal_with_saved_name(
+        self, mock_write_to_storage, mock_post_send, *args
+    ):
+        self.command.path = "s3://mybucket/backups/db.bak"
+        mock_write_to_storage.side_effect = [
+            "s3://mybucket/backups/db-saved.bak",
+            "s3://mybucket/backups/db-saved.bak.metadata",
+        ]
+        self.command._save_new_backup(TEST_DATABASE)
+
+        assert mock_write_to_storage.call_args_list[1].args[1] == "s3://mybucket/backups/db-saved.bak.metadata"
+        assert mock_post_send.call_args.kwargs["filename"] == "s3://mybucket/backups/db-saved.bak"
+
 
 @patch("dbbackup.settings.GPG_RECIPIENT", "test@test")
 @patch("sys.stdout", DEV_NULL)

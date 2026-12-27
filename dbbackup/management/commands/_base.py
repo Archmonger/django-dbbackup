@@ -112,7 +112,7 @@ class BaseDbBackupCommand(BaseCommand):
 
     def write_to_storage(self, file, path):
         self.logger.info("Writing file to %s", path)
-        self.storage.write_file(file, path)
+        return self.storage.write_file(file, path)
 
     def read_local_file(self, path):
         """Open file in read mode on local filesystem."""
