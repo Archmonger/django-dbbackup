@@ -201,7 +201,10 @@ class SqliteConnector(BaseDBConnector):
         # when foreign keys are active during restore.
         kept_sql = dict(kept)
         kept_names = list(kept_sql)
-        parents_of = lambda t: self._foreign_key_parents(cursor, t)
+
+        def parents_of(t):
+            return self._foreign_key_parents(cursor, t)
+
         for table_name in self._order_tables_by_dependencies(kept_names, parents_of):
             sql = kept_sql[table_name]
             if sql.startswith("CREATE TABLE"):

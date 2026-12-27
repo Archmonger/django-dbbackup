@@ -574,13 +574,11 @@ class IdentityColumnRestoreTest(TestCase):
 
     def _binary_connector(self):
         connector = PgDumpBinaryConnector()
-        connector.settings.update(
-            {
-                "ENGINE": "django.db.backends.postgresql",
-                "NAME": "dbname",
-                "HOST": "hostname",
-            }
-        )
+        connector.settings.update({
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": "dbname",
+            "HOST": "hostname",
+        })
         return connector
 
     def test_identity_prelude_from_sql(self):
@@ -654,11 +652,7 @@ class IdentityColumnRestoreTest(TestCase):
         assert _identity_prelude_from_text_dump(BytesIO(sql)) == expected
 
     def test_identity_prelude_ignores_multiline_single_quoted_strings(self):
-        sql = (
-            b"SELECT E'foo \\' ;\n"
-            b"ALTER TABLE public.x ALTER COLUMN id DROP DEFAULT;\n"
-            b"';\n"
-        )
+        sql = b"SELECT E'foo \\' ;\nALTER TABLE public.x ALTER COLUMN id DROP DEFAULT;\n';\n"
         assert _identity_prelude_from_sql(sql) == b""
         assert _identity_prelude_from_text_dump(BytesIO(sql)) == b""
 
@@ -693,9 +687,7 @@ class IdentityColumnRestoreTest(TestCase):
 
     @patch("dbbackup.db.postgresql._identity_prelude_file")
     @patch("dbbackup.db.postgresql.PgDumpConnector.run_command")
-    def test_restore_text_dump_over_identity_columns(
-        self, mock_run_command, mock_prelude_file
-    ):
+    def test_restore_text_dump_over_identity_columns(self, mock_run_command, mock_prelude_file):
         mock_run_command.return_value = (BytesIO(), BytesIO())
         mock_prelude_file.return_value.__enter__.return_value = "/tmp/prelude.sql"
         self.connector._target_has_identity_columns = Mock(return_value=True)
@@ -716,14 +708,10 @@ class IdentityColumnRestoreTest(TestCase):
         assert mock_run_command.call_args[1]["stdin"] is dump
 
     @patch("dbbackup.db.postgresql.PgDumpConnector.run_command")
-    def test_restore_text_dump_without_identity_columns_uses_standard_command(
-        self, mock_run_command
-    ):
+    def test_restore_text_dump_without_identity_columns_uses_standard_command(self, mock_run_command):
         mock_run_command.return_value = (BytesIO(), BytesIO())
         self.connector._target_has_identity_columns = Mock(return_value=False)
-        dump = BytesIO(
-            b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"
-        )
+        dump = BytesIO(b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n")
 
         self.connector.restore_dump(dump)
 
@@ -734,9 +722,7 @@ class IdentityColumnRestoreTest(TestCase):
         assert " dbname" not in command
 
     @patch("dbbackup.db.postgresql.PgDumpConnector.run_command")
-    def test_restore_text_dump_ignores_malicious_identifier_in_clean_section(
-        self, mock_run_command
-    ):
+    def test_restore_text_dump_ignores_malicious_identifier_in_clean_section(self, mock_run_command):
         mock_run_command.return_value = (BytesIO(), BytesIO())
         self.connector._target_has_identity_columns = Mock(return_value=True)
         self.connector.drop = False
@@ -756,9 +742,7 @@ class IdentityColumnRestoreTest(TestCase):
 
     @patch("dbbackup.db.postgresql._identity_prelude_file")
     @patch("dbbackup.db.postgresql.PgDumpConnector.run_command")
-    def test_restore_text_dump_over_identity_columns_without_drop(
-        self, mock_run_command, mock_prelude_file
-    ):
+    def test_restore_text_dump_over_identity_columns_without_drop(self, mock_run_command, mock_prelude_file):
         mock_run_command.return_value = (BytesIO(), BytesIO())
         mock_prelude_file.return_value.__enter__.return_value = "/tmp/prelude.sql"
         self.connector._target_has_identity_columns = Mock(return_value=True)
@@ -784,9 +768,7 @@ class IdentityColumnRestoreTest(TestCase):
         mock_prelude_file.return_value.__enter__.return_value = "/tmp/prelude.sql"
         self.connector._target_has_identity_columns = Mock(return_value=True)
         self.connector.single_transaction = False
-        dump = BytesIO(
-            b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"
-        )
+        dump = BytesIO(b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n")
 
         self.connector.restore_dump(dump)
 
@@ -820,9 +802,7 @@ class IdentityColumnRestoreTest(TestCase):
     ):
         mock_run_command.side_effect = [
             (
-                BytesIO(
-                    b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"
-                ),
+                BytesIO(b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"),
                 BytesIO(),
             ),
             (BytesIO(b"CREATE TABLE public.t (id bigint NOT NULL);\n"), BytesIO()),
@@ -852,9 +832,7 @@ class IdentityColumnRestoreTest(TestCase):
         assert "without a single transaction" in logs.output[0]
 
     @patch("dbbackup.db.postgresql.PgDumpBinaryConnector.run_command")
-    def test_restore_binary_dump_falls_back_when_sql_generation_fails(
-        self, mock_run_command
-    ):
+    def test_restore_binary_dump_falls_back_when_sql_generation_fails(self, mock_run_command):
         mock_run_command.side_effect = [
             CommandConnectorError("pg_restore failed"),
             (BytesIO(), BytesIO()),
@@ -870,14 +848,10 @@ class IdentityColumnRestoreTest(TestCase):
         assert "pg_restore" in mock_run_command.call_args_list[1][0][0]
 
     @patch("dbbackup.db.postgresql.PgDumpBinaryConnector.run_command")
-    def test_restore_binary_dump_falls_back_when_full_sql_generation_fails(
-        self, mock_run_command
-    ):
+    def test_restore_binary_dump_falls_back_when_full_sql_generation_fails(self, mock_run_command):
         mock_run_command.side_effect = [
             (
-                BytesIO(
-                    b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"
-                ),
+                BytesIO(b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"),
                 BytesIO(),
             ),
             CommandConnectorError("pg_restore failed"),
@@ -895,14 +869,10 @@ class IdentityColumnRestoreTest(TestCase):
 
     @patch("dbbackup.db.postgresql._identity_prelude_file")
     @patch("dbbackup.db.postgresql.PgDumpBinaryConnector.run_command")
-    def test_restore_binary_dump_over_identity_columns(
-        self, mock_run_command, mock_prelude_file
-    ):
+    def test_restore_binary_dump_over_identity_columns(self, mock_run_command, mock_prelude_file):
         mock_run_command.side_effect = [
             (
-                BytesIO(
-                    b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"
-                ),
+                BytesIO(b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"),
                 BytesIO(),
             ),
             (BytesIO(b"CREATE TABLE public.t (id bigint NOT NULL);\n"), BytesIO()),
@@ -935,14 +905,10 @@ class IdentityColumnRestoreTest(TestCase):
         )
 
     @patch("dbbackup.db.postgresql.PgDumpBinaryConnector.run_command")
-    def test_restore_binary_dump_without_serial_columns_uses_standard_command(
-        self, mock_run_command
-    ):
+    def test_restore_binary_dump_without_serial_columns_uses_standard_command(self, mock_run_command):
         mock_run_command.side_effect = [
             (
-                BytesIO(
-                    b"CREATE TABLE public.t (id bigint GENERATED BY DEFAULT AS IDENTITY);\n"
-                ),
+                BytesIO(b"CREATE TABLE public.t (id bigint GENERATED BY DEFAULT AS IDENTITY);\n"),
                 BytesIO(),
             ),
             (BytesIO(), BytesIO()),
@@ -972,8 +938,7 @@ class IdentityColumnRestoreTest(TestCase):
 
     def test_identity_prelude_from_text_dump_without_create(self):
         dump = BytesIO(
-            b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"
-            b"DROP SEQUENCE IF EXISTS public.t_id_seq;\n"
+            b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\nDROP SEQUENCE IF EXISTS public.t_id_seq;\n"
         )
         assert _identity_prelude_from_text_dump(dump) == (
             b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP IDENTITY IF EXISTS;\n"
@@ -989,9 +954,7 @@ class IdentityColumnRestoreTest(TestCase):
         cursor.__enter__ = Mock(return_value=cursor)
         cursor.__exit__ = Mock(return_value=False)
         cursor.fetchone.return_value = (True,)
-        self.connector.connection = Mock(
-            vendor="postgresql", cursor=Mock(return_value=cursor)
-        )
+        self.connector.connection = Mock(vendor="postgresql", cursor=Mock(return_value=cursor))
         assert self.connector._target_has_identity_columns() is True
 
     def test_target_has_identity_columns_false_when_query_fails(self):
@@ -999,9 +962,7 @@ class IdentityColumnRestoreTest(TestCase):
         cursor.__enter__ = Mock(return_value=cursor)
         cursor.__exit__ = Mock(return_value=False)
         cursor.execute.side_effect = DatabaseError("connection lost")
-        self.connector.connection = Mock(
-            vendor="postgresql", cursor=Mock(return_value=cursor)
-        )
+        self.connector.connection = Mock(vendor="postgresql", cursor=Mock(return_value=cursor))
         with self.assertLogs("dbbackup.command", level="WARNING"):
             assert self.connector._target_has_identity_columns() is False
 
@@ -1070,9 +1031,7 @@ class IdentityColumnRestoreTest(TestCase):
         assert "--no-owner" in command
 
     @patch("dbbackup.db.postgresql.PgDumpBinaryConnector.run_command")
-    def test_restore_binary_dump_skips_identity_path_for_data_section(
-        self, mock_run_command
-    ):
+    def test_restore_binary_dump_skips_identity_path_for_data_section(self, mock_run_command):
         mock_run_command.return_value = (BytesIO(), BytesIO())
         connector = self._binary_connector()
         connector._target_has_identity_columns = Mock(return_value=True)
@@ -1086,14 +1045,10 @@ class IdentityColumnRestoreTest(TestCase):
 
     @patch("dbbackup.db.postgresql._identity_prelude_file")
     @patch("dbbackup.db.postgresql.PgDumpBinaryConnector.run_command")
-    def test_restore_binary_dump_honors_pg_options_single_transaction(
-        self, mock_run_command, mock_prelude_file
-    ):
+    def test_restore_binary_dump_honors_pg_options_single_transaction(self, mock_run_command, mock_prelude_file):
         mock_run_command.side_effect = [
             (
-                BytesIO(
-                    b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"
-                ),
+                BytesIO(b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"),
                 BytesIO(),
             ),
             (BytesIO(b"CREATE TABLE public.t (id bigint NOT NULL);\n"), BytesIO()),
@@ -1175,9 +1130,7 @@ class IdentityColumnRestoreTest(TestCase):
 
     @patch("dbbackup.db.postgresql._identity_prelude_file")
     @patch("dbbackup.db.postgresql.PgDumpBinaryConnector.run_command")
-    def test_restore_binary_dump_honors_restore_suffix_single_transaction(
-        self, mock_run_command, mock_prelude_file
-    ):
+    def test_restore_binary_dump_honors_restore_suffix_single_transaction(self, mock_run_command, mock_prelude_file):
         mock_run_command.side_effect = [
             (
                 BytesIO(b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"),
@@ -1223,9 +1176,7 @@ class IdentityColumnRestoreTest(TestCase):
 
     @patch("dbbackup.db.postgresql._identity_prelude_file")
     @patch("dbbackup.db.postgresql.PgDumpBinaryConnector.run_command")
-    def test_restore_binary_dump_honors_restore_options_single_transaction(
-        self, mock_run_command, mock_prelude_file
-    ):
+    def test_restore_binary_dump_honors_restore_options_single_transaction(self, mock_run_command, mock_prelude_file):
         mock_run_command.side_effect = [
             (
                 BytesIO(b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP DEFAULT;\n"),

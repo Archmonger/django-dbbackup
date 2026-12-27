@@ -89,13 +89,9 @@ class MongoDBTestRunner:
         """Run a command and optionally check for errors."""
         self._log(f"Running: {' '.join(cmd)}")
 
-        result = subprocess.run(
-            cmd, capture_output=capture_output, text=True, check=False, **kwargs
-        )
+        result = subprocess.run(cmd, capture_output=capture_output, text=True, check=False, **kwargs)
         if check and result.returncode != 0:
-            error_msg = (
-                f"Command failed with exit code {result.returncode}: {' '.join(cmd)}"
-            )
+            error_msg = f"Command failed with exit code {result.returncode}: {' '.join(cmd)}"
             if capture_output:
                 if result.stdout:
                     error_msg += f"\nSTDOUT: {result.stdout}"
@@ -221,14 +217,12 @@ class MongoLiveTest:
 
         # Override database settings
         db_config = self.mongo_runner.get_database_config()
-        os.environ.update(
-            {
-                "DB_ENGINE": db_config["ENGINE"],
-                "DB_NAME": db_config["NAME"],
-                "DB_USER": db_config["USER"],
-                "DB_HOST": db_config["HOST"],
-            }
-        )
+        os.environ.update({
+            "DB_ENGINE": db_config["ENGINE"],
+            "DB_NAME": db_config["NAME"],
+            "DB_USER": db_config["USER"],
+            "DB_HOST": db_config["HOST"],
+        })
         # Only set password if it exists
         if db_config["PASSWORD"]:
             os.environ["DB_PASSWORD"] = db_config["PASSWORD"]
@@ -241,14 +235,12 @@ class MongoLiveTest:
         # Configure storage for backups - use unique directory per test
         backup_dir = os.path.join(str(self.mongo_runner.temp_dir), "backups")
         os.makedirs(backup_dir, exist_ok=True)
-        os.environ.update(
-            {
-                "STORAGE": "django.core.files.storage.FileSystemStorage",
-                "STORAGE_LOCATION": backup_dir,
-                "STORAGE_OPTIONS": f"location={backup_dir}",
-                "MEDIA_ROOT": os.path.join(str(self.mongo_runner.temp_dir), "media"),
-            }
-        )
+        os.environ.update({
+            "STORAGE": "django.core.files.storage.FileSystemStorage",
+            "STORAGE_LOCATION": backup_dir,
+            "STORAGE_OPTIONS": f"location={backup_dir}",
+            "MEDIA_ROOT": os.path.join(str(self.mongo_runner.temp_dir), "media"),
+        })
 
         # Setup Django only if not already configured
         if not django.apps.apps.ready:
@@ -333,9 +325,7 @@ class MongoLiveTest:
                 os.remove(test_file)
 
             # Verify data is cleared
-            if self.mongo_runner.client[
-                self.mongo_runner.test_db_name
-            ].list_collection_names():
+            if self.mongo_runner.client[self.mongo_runner.test_db_name].list_collection_names():
                 raise AssertionError("Test data was not properly cleared")
             if os.path.exists(test_file):
                 raise AssertionError("Media files were not properly cleared")
@@ -358,37 +348,27 @@ class MongoLiveTest:
             with open(test_file) as f:
                 content = f.read()
                 if content != "test content":
-                    raise AssertionError(
-                        f"Media file content mismatch: expected 'test content', got '{content}'"
-                    )
+                    raise AssertionError(f"Media file content mismatch: expected 'test content', got '{content}'")
 
             self._log(f"{SYMBOL_PASS} {self.connector_name} backup/restore test PASSED")
             return True
 
         except RuntimeError as e:
-            if "Could not connect to MongoDB" in str(
-                e
-            ) or "MongoDB client tools" in str(e):
+            if "Could not connect to MongoDB" in str(e) or "MongoDB client tools" in str(e):
                 self._log(f"MongoDB not available, skipping test: {e}")
                 return False if GITHUB_ACTIONS else "skipped"
             else:
-                self._log(
-                    f"{SYMBOL_FAIL} {self.connector_name} backup/restore test FAILED: {e}"
-                )
+                self._log(f"{SYMBOL_FAIL} {self.connector_name} backup/restore test FAILED: {e}")
                 return False
         except Exception as e:
-            self._log(
-                f"{SYMBOL_FAIL} {self.connector_name} backup/restore test FAILED: {e}"
-            )
+            self._log(f"{SYMBOL_FAIL} {self.connector_name} backup/restore test FAILED: {e}")
             return False
 
         finally:
             self.mongo_runner.cleanup()
 
 
-def _connector_test_entry(
-    connector_name: str, verbose: bool
-):  # pragma: no cover - executed in subprocess
+def _connector_test_entry(connector_name: str, verbose: bool):  # pragma: no cover - executed in subprocess
     """Subprocess entry point to run a single connector test.
 
     Needs to be at module top-level so it can be imported/pickled on Windows
@@ -415,9 +395,7 @@ def run_single_connector_test(connector_name, verbose=False):
 
     # Normal path: run in a separate process for isolation
     def _run_subprocess():  # local helper kept simple; not used as target
-        process_local = Process(
-            target=_connector_test_entry, args=(connector_name, verbose)
-        )
+        process_local = Process(target=_connector_test_entry, args=(connector_name, verbose))
         process_local.start()
         process_local.join()
         return process_local
@@ -435,9 +413,7 @@ def run_single_connector_test(connector_name, verbose=False):
         return process.exitcode == 0
     except AttributeError as exc:  # Defensive: pickling or spawn related
         if os.name == "nt":
-            print(
-                f"{SYMBOL_FAIL} Multiprocessing issue on Windows ({exc}); running in-process instead."
-            )
+            print(f"{SYMBOL_FAIL} Multiprocessing issue on Windows ({exc}); running in-process instead.")
             test_runner = MongoLiveTest(connector_name, verbose)
             return test_runner.run_backup_restore_test()
         raise
@@ -490,21 +466,15 @@ def main():
     """Main entry point for the script."""
     import argparse
 
-    parser = argparse.ArgumentParser(
-        description="Run live MongoDB tests for django-dbbackup"
-    )
+    parser = argparse.ArgumentParser(description="Run live MongoDB tests for django-dbbackup")
     parser.add_argument(
         "--connector",
         default="MongoDumpConnector",
         choices=MONGO_CONNECTORS,
         help="MongoDB connector to test (default: %(default)s)",
     )
-    parser.add_argument(
-        "--verbose", "-v", action="store_true", help="Enable verbose output"
-    )
-    parser.add_argument(
-        "--all", action="store_true", help="Test all MongoDB connectors"
-    )
+    parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose output")
+    parser.add_argument("--all", action="store_true", help="Test all MongoDB connectors")
 
     args = parser.parse_args()
 

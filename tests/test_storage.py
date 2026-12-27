@@ -639,7 +639,9 @@ class StorageWriteFileTest(TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             storage = Storage(DEFAULT_STORAGE_PATH, location=tmpdir)
             target_name = "default-host-2026-01-01-120000.psql"
-            meta = lambda: ContentFile(json.dumps({"engine": "sqlite3"}).encode())
+
+            def meta():
+                return ContentFile(json.dumps({"engine": "sqlite3"}).encode())
 
             first = storage.write_file(ContentFile(b"dump1"), target_name)
             storage.write_file(meta(), f"{first}.metadata")

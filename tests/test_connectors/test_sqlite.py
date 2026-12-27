@@ -624,8 +624,7 @@ class SqliteConnectorRegressionTest(TestCase):
         assert "`c``ol\numn`" in flattened
         assert "[br\nacket]" in flattened
         outside_literals = (
-            flattened
-            .replace("'it''s\nok'", "")
+            flattened.replace("'it''s\nok'", "")
             .replace('"co""l\numn"', "")
             .replace("`c``ol\numn`", "")
             .replace("[br\nacket]", "")
