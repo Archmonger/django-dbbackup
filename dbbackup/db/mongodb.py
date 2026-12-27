@@ -14,20 +14,32 @@ class MongoDumpConnector(BaseCommandDBConnector):
     object_check = True
     drop = True
 
-    def _create_dump(self):
-        cmd = f"{self.dump_cmd} --db {self.settings['NAME']}"
+    def _host_spec(self):
+        """Build the --host value, quoting it and only appending the default
+        port when the host carries none.
+
+        Appending ":PORT" blindly corrupts replica-set seed lists whose
+        members already carry ports (``rs0/h1:27017,h2:27017`` would become
+        ``...,h2:27017:27017``, an invalid seed list).
+        """
         host = self.settings.get("HOST") or "localhost"
         port = self.settings.get("PORT") or 27017
-        cmd += f" --host {host}:{port}"
+        if ":" in host:
+            return shlex.quote(host)
+        return shlex.quote(f"{host}:{port}")
+
+    def _create_dump(self):
+        cmd = f"{self.dump_cmd} --db {shlex.quote(self.settings['NAME'])}"
+        cmd += f" --host {self._host_spec()}"
         if self.settings.get("USER"):
-            cmd += f" --username {self.settings['USER']}"
+            cmd += f" --username {shlex.quote(self.settings['USER'])}"
         if self.settings.get("PASSWORD"):
             cmd += f" --password {shlex.quote(self.settings['PASSWORD'])}"
 
         if self.settings.get("AUTH_SOURCE"):
-            cmd += f" --authenticationDatabase {self.settings['AUTH_SOURCE']}"
+            cmd += f" --authenticationDatabase {shlex.quote(self.settings['AUTH_SOURCE'])}"
         for collection in self.exclude:
-            cmd += f" --excludeCollection {collection}"
+            cmd += f" --excludeCollection {shlex.quote(collection)}"
         cmd += " --archive"
         if dump_options := self._format_dump_options():
             cmd += f" {dump_options}"
@@ -39,16 +51,14 @@ class MongoDumpConnector(BaseCommandDBConnector):
 
     def _restore_dump(self, dump):
         cmd = self.restore_cmd
-        host = self.settings.get("HOST") or "localhost"
-        port = self.settings.get("PORT") or 27017
-        cmd += f" --host {host}:{port}"
+        cmd += f" --host {self._host_spec()}"
         if self.settings.get("USER"):
-            cmd += f" --username {self.settings['USER']}"
+            cmd += f" --username {shlex.quote(self.settings['USER'])}"
         if self.settings.get("PASSWORD"):
             cmd += f" --password {shlex.quote(self.settings['PASSWORD'])}"
 
         if self.settings.get("AUTH_SOURCE"):
-            cmd += f" --authenticationDatabase {self.settings['AUTH_SOURCE']}"
+            cmd += f" --authenticationDatabase {shlex.quote(self.settings['AUTH_SOURCE'])}"
         if self.object_check:
             cmd += " --objcheck"
         if self.drop:

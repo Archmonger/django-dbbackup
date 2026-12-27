@@ -1,6 +1,10 @@
+import json
+import tempfile
 from unittest.mock import patch
 
 import pytest
+from django.core.files.base import ContentFile
+from django.core.files.storage import FileSystemStorage
 from django.test import TestCase, override_settings
 
 from dbbackup import utils
@@ -362,3 +366,203 @@ class StorageEdgeCasesTest(TestCase):
             storage.get_older_backup()
 
         assert "There's no backup file available" in str(context)
+
+
+class StorageExplicitOptionsTest(TestCase):
+    """Explicit options take precedence over settings.STORAGE_OPTIONS instead of being overwritten."""
+
+    @patch("dbbackup.settings.STORAGE", DEFAULT_STORAGE_PATH)
+    @patch("dbbackup.settings.STORAGE_OPTIONS", {"location": "settings-dir"})
+    def test_get_storage_explicit_options_win(self, *args):
+        storage = get_storage(options={"location": "explicit-dir"})
+        assert storage.storage.location == FileSystemStorage(location="explicit-dir").location
+
+    @patch("dbbackup.settings.STORAGE", DEFAULT_STORAGE_PATH)
+    @patch("dbbackup.settings.STORAGE_OPTIONS", {"location": "settings-dir"})
+    def test_direct_options_win(self, *args):
+        storage = Storage(location="explicit-dir")
+        assert storage.storage.location == FileSystemStorage(location="explicit-dir").location
+
+    @patch("dbbackup.settings.STORAGE", "tests.utils.FakeStorage")
+    @patch("dbbackup.settings.STORAGE_OPTIONS", {"bucket_name": "prod-s3-bucket"})
+    def test_settings_options_not_leaked_into_other_backend(self, *args):
+        storage = get_storage(path=DEFAULT_STORAGE_PATH, options={"location": "explicit-dir"})
+        assert isinstance(storage.storage, FileSystemStorage)
+
+    @patch("dbbackup.settings.STORAGE", DEFAULT_STORAGE_PATH)
+    @patch("dbbackup.settings.STORAGE_OPTIONS", {"location": "settings-dir"})
+    def test_settings_options_still_used_without_explicit_options(self, *args):
+        storage = get_storage()
+        assert storage.storage.location == FileSystemStorage(location="settings-dir").location
+
+
+class StorageInvalidDateFileTest(TestCase):
+    """Files whose names only resemble a date are not backups and must not break storage operations."""
+
+    def test_invalid_date_file_ignored(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = Storage(DEFAULT_STORAGE_PATH, location=tmpdir)
+            storage.write_file(ContentFile(b"valid1"), "default-host-2026-01-01-120000.psql")
+            storage.write_file(ContentFile(b"valid2"), "default-host-2026-01-02-120000.psql")
+            storage.write_file(ContentFile(b"log"), "export-2026-99-99-999999.log")
+
+            assert sorted(storage.list_backups()) == [
+                "default-host-2026-01-01-120000.psql",
+                "default-host-2026-01-02-120000.psql",
+            ]
+            assert storage.get_latest_backup() == "default-host-2026-01-02-120000.psql"
+            assert storage.get_older_backup() == "default-host-2026-01-01-120000.psql"
+
+            storage.clean_old_backups(keep_number=1)
+            assert sorted(storage.list_directory()) == [
+                "default-host-2026-01-02-120000.psql",
+                "export-2026-99-99-999999.log",
+            ]
+
+
+class StorageNameComponentFilterTest(TestCase):
+    """database/servername filters match whole filename components, not substrings."""
+
+    def setUp(self):
+        HANDLED_FILES.clean()
+        self.storage = get_storage()
+        HANDLED_FILES["written_files"] = [
+            (name, None)
+            for name in [
+                "app-host-2026-01-03-120000.psql",
+                "app_analytics-host-2026-01-01-120000.psql",
+                "app_analytics-host-2026-01-04-120000.psql",
+                "billing-web1-2026-01-03-120000.psql",
+                "billing-web10-2026-01-01-120000.psql",
+            ]
+        ]
+
+    def tearDown(self):
+        HANDLED_FILES.clean()
+
+    def test_database_filter_is_component_exact(self):
+        with patch.dict("django.conf.settings.DATABASES", {"app": {}, "app_analytics": {}}, clear=True):
+            assert self.storage.list_backups(content_type="db", database="app") == ["app-host-2026-01-03-120000.psql"]
+
+    def test_servername_filter_is_component_exact(self):
+        assert self.storage.list_backups(content_type="db", servername="web1") == [
+            "billing-web1-2026-01-03-120000.psql"
+        ]
+
+    def test_clean_does_not_delete_other_database_backup(self):
+        with patch.dict("django.conf.settings.DATABASES", {"app": {}, "app_analytics": {}}, clear=True):
+            self.storage.clean_old_backups(content_type="db", database="app", keep_number=1)
+        assert HANDLED_FILES["deleted_files"] == []
+
+    def test_clean_does_not_delete_other_server_backup(self):
+        self.storage.clean_old_backups(content_type="db", servername="web1", keep_number=1)
+        assert HANDLED_FILES["deleted_files"] == []
+
+
+class StorageExtensionFilterTest(TestCase):
+    """Compression/encryption/content-type filters look at the real extension, not substrings."""
+
+    def setUp(self):
+        HANDLED_FILES.clean()
+        self.storage = get_storage()
+        self.tar_host = utils.filename_generate("psql", database_name="default", servername="web.target.internal")
+        self.gz_host = utils.filename_generate("psql", database_name="default", servername="db.gz.example.com")
+        self.gpg_host = utils.filename_generate("psql", database_name="default", servername="node.gpg.internal")
+        HANDLED_FILES["written_files"] = [(name, None) for name in (self.tar_host, self.gz_host, self.gpg_host)]
+
+    def tearDown(self):
+        HANDLED_FILES.clean()
+
+    def test_tar_in_hostname_is_not_media(self):
+        assert self.storage.list_backups(content_type="db", servername="web.target.internal") == [self.tar_host]
+        assert self.storage.list_backups(content_type="media", servername="web.target.internal") == []
+        assert self.storage.get_latest_backup(content_type="db", servername="web.target.internal") == self.tar_host
+
+    def test_gz_in_hostname_is_not_compressed(self):
+        assert self.storage.list_backups(compressed=False, servername="db.gz.example.com") == [self.gz_host]
+        assert self.storage.list_backups(compressed=True, servername="db.gz.example.com") == []
+
+    def test_gpg_in_hostname_is_not_encrypted(self):
+        assert self.storage.list_backups(encrypted=False, servername="node.gpg.internal") == [self.gpg_host]
+        assert self.storage.list_backups(encrypted=True, servername="node.gpg.internal") == []
+
+    def test_media_cleanup_keeps_db_backups(self):
+        self.storage.clean_old_backups(content_type="media", keep_number=0)
+        assert HANDLED_FILES["deleted_files"] == []
+
+    def test_multi_extension_file_still_classifies(self):
+        name = utils.filename_generate("db.gz.gpg", "foodb", "fooserver")
+        HANDLED_FILES["written_files"].append((name, None))
+        assert self.storage.list_backups(encrypted=True, compressed=True) == [name]
+        assert self.storage.list_backups(encrypted=True, compressed=False) == []
+        assert self.storage.list_backups(content_type="db") == [self.tar_host, self.gz_host, self.gpg_host, name]
+
+
+class StorageCleanupKeepNumberTest(TestCase):
+    """clean_old_backups default keep number must not use the media limit for database backups."""
+
+    def setUp(self):
+        HANDLED_FILES.clean()
+        self.storage = get_storage()
+
+    def tearDown(self):
+        HANDLED_FILES.clean()
+
+    @patch("dbbackup.settings.CLEANUP_KEEP", 5)
+    @patch("dbbackup.settings.CLEANUP_KEEP_MEDIA", 1)
+    def test_default_content_type_uses_cleanup_keep(self):
+        HANDLED_FILES["written_files"] = [(f"foodb-host-2026-01-0{day}-120000.psql", None) for day in range(1, 6)]
+        self.storage.clean_old_backups(database="foodb")
+        assert HANDLED_FILES["deleted_files"] == []
+
+    @patch("dbbackup.settings.CLEANUP_KEEP", 10)
+    @patch("dbbackup.settings.CLEANUP_KEEP_MEDIA", 1)
+    def test_media_content_type_uses_cleanup_keep_media(self):
+        HANDLED_FILES["written_files"] = [(f"host-2026-01-0{day}-120000.tar", None) for day in range(1, 6)]
+        self.storage.clean_old_backups(content_type="media")
+        assert len(HANDLED_FILES["deleted_files"]) == 4
+
+
+class LeadingSlashLocationFakeStorage(FakeStorage):
+    """A backend whose location and listdir entries carry a leading slash (e.g. FTP/SFTP-style)."""
+
+    location = "/dev"
+
+    def listdir(self, path):
+        return ([], [f"{self.location}/{f[0]}" for f in HANDLED_FILES["written_files"]])
+
+
+class StorageLeadingSlashLocationTest(TestCase):
+    def test_leading_slash_location_prefix_is_stripped(self):
+        HANDLED_FILES.clean()
+        backup_name = utils.filename_generate("db", "foodb")
+        HANDLED_FILES["written_files"] = [(backup_name, None)]
+        storage = Storage("tests.utils.FakeStorage")
+        storage.storage = LeadingSlashLocationFakeStorage()
+
+        assert storage.list_directory() == [backup_name]
+        assert storage.list_backups() == [backup_name]
+
+
+class StorageWriteFileTest(TestCase):
+    def test_write_file_returns_saved_name_and_keeps_metadata_paired(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = Storage(DEFAULT_STORAGE_PATH, location=tmpdir)
+            target_name = "default-host-2026-01-01-120000.psql"
+            meta = lambda: ContentFile(json.dumps({"engine": "sqlite3"}).encode())
+
+            first = storage.write_file(ContentFile(b"dump1"), target_name)
+            storage.write_file(meta(), f"{target_name}.metadata")
+            second = storage.write_file(ContentFile(b"dump2"), target_name)
+            storage.write_file(meta(), f"{target_name}.metadata")
+
+            # The actual saved name is returned so callers can pair sidecars;
+            # a same-name backup replaces the previous one instead of being
+            # renamed, keeping its "<name>.metadata" sidecar paired.
+            assert first == target_name
+            assert second == target_name
+            assert sorted(storage.list_directory()) == [target_name, f"{target_name}.metadata"]
+            assert storage.list_backups() == [target_name]
+
+            storage.clean_old_backups(keep_number=0)
+            assert storage.list_directory() == []

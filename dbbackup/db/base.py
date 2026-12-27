@@ -125,10 +125,14 @@ class BaseDBConnector:
                 self._warn_deprecated_setting(attr_lower)
         for attr in self.MUTABLE_ATTRIBUTES:
             value = getattr(self, attr, None)
-            if isinstance(value, list):
-                setattr(self, attr, list(value))
-            elif isinstance(value, dict):
+            if isinstance(value, dict):
                 setattr(self, attr, dict(value))
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                # Sequences coming from DBBACKUP_CONNECTORS may be tuples (the
+                # standard Django settings style) or sets. Normalize them to a
+                # fresh list so callers can freely mutate (e.g. ``exclude.extend``)
+                # without AttributeError or leaking into user settings.
+                setattr(self, attr, list(value))
 
     def _warn_deprecated_setting(self, attr_name: str) -> None:
         """Emit a one-time DeprecationWarning for a legacy connector setting."""
@@ -264,6 +268,9 @@ class BaseCommandDBConnector(BaseDBConnector):
         logger.debug(command)
         original_command = command
         cmd = _split_command(command)
+        if not cmd:
+            msg = f"Error running: {command!r}\nThe command is empty or contains no executable."
+            raise exceptions.CommandConnectorError(msg)
         stdout = SpooledTemporaryFile(max_size=settings.TMP_FILE_MAX_SIZE, dir=settings.TMP_DIR)
         stderr = SpooledTemporaryFile(max_size=settings.TMP_FILE_MAX_SIZE, dir=settings.TMP_DIR)
         full_env = os.environ.copy() if self.use_parent_env else {}
@@ -280,7 +287,7 @@ class BaseCommandDBConnector(BaseDBConnector):
                 if original_command == "env":
                     return self._env_shim(stdout, stderr, env)
                 # Builtin echo
-                if original_command.startswith("echo"):
+                if original_command.split(" ", 1)[0] == "echo":
                     return self._echo_shim(stdout, stderr, original_command)
                 # Builtin cat (only used with stdin)
                 if original_command == "cat":
@@ -297,7 +304,10 @@ class BaseCommandDBConnector(BaseDBConnector):
             process.wait()
             if process.poll():
                 stderr.seek(0)
-                msg = f"Error running: {command}\n{stderr.read().decode('utf-8')}"
+                # Database tools may emit legacy/non-UTF-8 encodings on stderr
+                # (e.g. latin1 table names); never let a decode error replace the
+                # actionable CommandConnectorError.
+                msg = f"Error running: {command}\n{stderr.read().decode('utf-8', errors='replace')}"
                 raise exceptions.CommandConnectorError(msg)
             return self._reset_streams(stdout, stderr)
 

@@ -1,5 +1,6 @@
 import contextlib
 import os
+import re
 import sqlite3
 import warnings
 from io import BytesIO
@@ -18,7 +19,7 @@ WHERE "sql" NOT NULL AND "type" == 'table'
 ORDER BY "name"
 """
 DUMP_ETC = """
-SELECT "name", "type", "sql"
+SELECT "name", "type", "sql", "tbl_name"
 FROM "sqlite_master"
 WHERE "sql" NOT NULL AND "type" IN ('index', 'trigger', 'view')
 """
@@ -30,25 +31,159 @@ class SqliteConnector(BaseDBConnector):
     Restore by evaluate the created SQL.
     """
 
+    @staticmethod
+    def _is_virtual_table_sql(sql):
+        return sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE")
+
+    @staticmethod
+    def _flatten_create_table(sql):
+        """Collapse a CREATE TABLE statement to a single line.
+
+        Newlines are removed only OUTSIDE string literals, quoted identifiers
+        and comments, and comments are dropped. A blind ``replace`` would glue
+        tokens together (``TEXT\\n    NOT NULL`` -> ``TEXTNOT NULL``) or let a
+        ``-- comment`` swallow the closing parenthesis, corrupting the schema.
+        """
+        out = []
+        i = 0
+        n = len(sql)
+        while i < n:
+            ch = sql[i]
+            nxt = sql[i + 1] if i + 1 < n else ""
+            if ch == "'":
+                out.append(ch)
+                i += 1
+                # Single-quoted string literal: '' is an escaped quote.
+                while i < n:
+                    if sql[i] == "'":
+                        out.append("'")
+                        i += 1
+                        if i < n and sql[i] == "'":
+                            out.append("'")
+                            i += 1
+                            continue
+                        break
+                    out.append(sql[i])
+                    i += 1
+                continue
+            if ch == '"':
+                out.append(ch)
+                i += 1
+                # Quoted identifier: "" is an escaped double quote. Newlines are
+                # kept verbatim because they are part of the identifier.
+                while i < n:
+                    if sql[i] == '"':
+                        out.append('"')
+                        i += 1
+                        if i < n and sql[i] == '"':
+                            out.append('"')
+                            i += 1
+                            continue
+                        break
+                    out.append(sql[i])
+                    i += 1
+                continue
+            if ch == "-" and nxt == "-":
+                # Line comment: drop it entirely (up to but excluding newline).
+                j = sql.find("\n", i)
+                i = n if j == -1 else j
+                continue
+            if ch == "/" and nxt == "*":
+                # Block comment: drop it entirely.
+                j = sql.find("*/", i + 2)
+                i = n if j == -1 else j + 2
+                continue
+            if ch == "\n":
+                i += 1  # drop the newline; surrounding spaces keep tokens apart
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    def _foreign_key_parents(self, cursor, table_name):
+        """Return the set of referenced tables that are part of the dump."""
+        quoted = table_name.replace('"', '""')
+        cursor.execute(f'PRAGMA foreign_key_list("{quoted}")')
+        return {row[2] for row in cursor.fetchall()}
+
+    @staticmethod
+    def _order_tables_by_dependencies(table_names, parents_of):
+        """Order table names so that referenced (parent) tables come first.
+
+        Restoring inside ``transaction.atomic()`` cannot disable foreign keys;
+        ``PRAGMA defer_foreign_keys`` does not suppress ``ON DELETE CASCADE``.
+        With parents restored before children, an ``INSERT OR REPLACE`` on a
+        parent cannot cascade-delete rows that the dump is about to restore.
+        Tables in a dependency cycle keep their relative (alphabetical) order.
+        """
+        name_set = set(table_names)
+        remaining = list(table_names)
+        ordered = []
+        while remaining:
+            unplaced = set(remaining)
+            # A self-reference never blocks ordering: the table's rows are
+            # written in one block anyway.
+            ready = [t for t in remaining if not (parents_of(t) & name_set & unplaced - {t})]
+            if not ready:
+                # Dependency cycle among the remaining tables: keep them in
+                # their relative (alphabetical) order.
+                ordered.extend(remaining)
+                break
+            for t in ready:
+                ordered.append(t)
+                remaining.remove(t)
+        return ordered
+
     def _write_dump(self, fileobj):
         cursor = self.connection.cursor()
         cursor.execute(DUMP_TABLES)
-        for table_name, _, sql in cursor.fetchall():
-            if table_name.startswith("sqlite_") or table_name in self.exclude:
-                continue
+        tables = cursor.fetchall()
+
+        # FTS5 (and other virtual table extensions) keep internal bookkeeping in
+        # shadow tables named "<virtual table>_<suffix>". Dumping those shadow
+        # tables alongside the virtual table duplicates rows and corrupts the
+        # FTS index on restore, so skip them (like the sqlite3 CLI does).
+        virtual_tables = [name for name, _, sql in tables if self._is_virtual_table_sql(sql)]
+
+        def is_shadow_table(name):
+            return any(name != vt and name.startswith(f"{vt}_") for vt in virtual_tables)
+
+        kept = [
+            (name, sql)
+            for name, _, sql in tables
+            if not name.startswith("sqlite_") and name not in self.exclude and not is_shadow_table(name)
+        ]
+
+        # Restore parents before children so cascades cannot eat restored rows
+        # when foreign keys are active during restore.
+        kept_sql = dict(kept)
+        kept_names = list(kept_sql)
+        parents_of = lambda t: self._foreign_key_parents(cursor, t)
+        for table_name in self._order_tables_by_dependencies(kept_names, parents_of):
+            sql = kept_sql[table_name]
             if sql.startswith("CREATE TABLE"):
-                sql = sql.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS")
-                # Make SQL commands in 1 line
-                sql = sql.replace("\n    ", "")
-                sql = sql.replace("\n)", ")")
+                sql = sql.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1)
+                # Make SQL commands in 1 line without corrupting literals/comments
+                sql = self._flatten_create_table(sql)
             fileobj.write(f"{sql};\n".encode())
 
             table_name_ident = table_name.replace('"', '""')
             cursor.execute(f'PRAGMA table_info("{table_name_ident}")')
             column_names = [str(table_info[1]) for table_info in cursor.fetchall()]
-            q = """SELECT 'INSERT OR REPLACE INTO "{0}" VALUES({1})' FROM "{0}";\n""".format(
+            is_virtual = self._is_virtual_table_sql(sql)
+            if is_virtual:
+                # Virtual tables (e.g. FTS5) reassign rowids on plain INSERT,
+                # which would renumber rows after a delete left non-contiguous
+                # rowids. Dump the rowid explicitly so restore preserves it.
+                select_columns = ["rowid", *column_names]
+                columns_part = ",".join(select_columns)
+            else:
+                select_columns = column_names
+                columns_part = ""
+            q = """SELECT 'INSERT OR REPLACE INTO "{0}"{1} VALUES({2})' FROM "{0}";\n""".format(
                 table_name_ident,
-                ",".join(f"""'||quote("{col.replace('"', '""')}")||'""" for col in column_names),
+                f"({columns_part})" if columns_part else "",
+                ",".join(f"""'||quote("{col.replace('"', '""')}")||'""" for col in select_columns),
             )
             cursor.execute(q)
             for row in cursor:
@@ -56,8 +191,17 @@ class SqliteConnector(BaseDBConnector):
 
         # Dump indexes, triggers, and views after all tables are created
         cursor.execute(DUMP_ETC)
-        for _name, _, sql in cursor.fetchall():
-            if sql.startswith("CREATE INDEX"):
+        for _name, _type, sql, tbl_name in cursor.fetchall():
+            # Never emit schema objects belonging to excluded tables, SQLite
+            # internals, or virtual-table shadow tables: they would fail with
+            # "no such table" on restore.
+            if tbl_name.startswith("sqlite_") or tbl_name in self.exclude or is_shadow_table(tbl_name):
+                continue
+            if _type == "view" and any(re.search(rf"\b{re.escape(excluded)}\b", sql) for excluded in self.exclude):
+                continue
+            if sql.startswith("CREATE UNIQUE INDEX"):
+                sql = sql.replace("CREATE UNIQUE INDEX", "CREATE UNIQUE INDEX IF NOT EXISTS", 1)
+            elif sql.startswith("CREATE INDEX"):
                 sql = sql.replace("CREATE INDEX", "CREATE INDEX IF NOT EXISTS", 1)
             elif sql.startswith("CREATE TRIGGER"):
                 sql = sql.replace("CREATE TRIGGER", "CREATE TRIGGER IF NOT EXISTS", 1)
@@ -210,6 +354,16 @@ class SqliteBackupConnector(BaseDBConnector):
         try:
             with bkp_db_file:
                 copyfileobj(dump, bkp_db_file)
+            # sqlite3.connect() treats a 0-byte file as a valid empty database,
+            # so a truncated/empty dump would silently wipe the target without
+            # any error. Refuse it before touching the database.
+            if os.path.getsize(bkp_path) == 0:
+                msg = (
+                    "SQLite restore received an empty (0-byte) dump; refusing to "
+                    "wipe the database. The backup file may be truncated or the "
+                    "download may have failed."
+                )
+                raise RestoreError(msg)
             with contextlib.closing(sqlite3.connect(bkp_path)) as bkp_db_connection:
                 try:
                     bkp_db_connection.backup(dst_db_connection)

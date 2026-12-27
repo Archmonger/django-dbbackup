@@ -1,5 +1,8 @@
 import importlib
 import json
+import os
+import tempfile
+from io import BytesIO
 from unittest.mock import Mock, patch
 
 import pytest
@@ -158,6 +161,74 @@ class DbrestoreMetadataTest(TestCase):
             self.command._check_metadata("backup.dump")
 
         assert "Restoring to a different database engine is not supported" in str(cm.value)
+
+    def test_metadata_validator_returning_none_allows_restore(self, *args):
+        """A metadata validator returning None means 'allow' per the docs; only
+        an explicit False is a validation failure (regression #02)."""
+        metadata = {"engine": settings.DATABASES["default"]["ENGINE"]}
+        self.command.storage.read_file.return_value = Mock(read=lambda: json.dumps(metadata))
+
+        with patch("dbbackup.utils.validate_user_metadata", return_value=None):
+            # Must not raise.
+            self.command._check_metadata("backup.dump")
+
+        with (
+            patch("dbbackup.utils.validate_user_metadata", return_value=False),
+            pytest.raises(CommandError, match="Custom metadata validation failed"),
+        ):
+            self.command._check_metadata("backup.dump")
+
+    def test_local_malformed_metadata_is_ignored(self, *args):
+        """Malformed local metadata JSON must warn and be ignored instead of
+        raising JSONDecodeError (regression #04)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dump_path = os.path.join(tmpdir, "backup.dump")
+            with open(dump_path, "w") as fd:
+                fd.write("dump")
+            with open(dump_path + ".metadata", "w") as fd:
+                fd.write("{not valid json")
+            self.command.path = dump_path
+            assert self.command._check_metadata(dump_path) is None
+
+    def test_non_dict_metadata_is_ignored(self, *args):
+        """Non-dict metadata JSON must be ignored instead of raising
+        AttributeError, on both storage and local paths (regression #05)."""
+        payloads = ('["a", "list"]', '"just a string"', "123", "true")
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                self.command.storage.read_file.return_value = Mock(read=lambda value=payload: value)
+                assert self.command._check_metadata("backup.dump") is None
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    dump_path = os.path.join(tmpdir, "backup.dump")
+                    with open(dump_path, "w") as fd:
+                        fd.write("dump")
+                    with open(dump_path + ".metadata", "w") as fd:
+                        fd.write(payload)
+                    self.command.path = dump_path
+                    assert self.command._check_metadata(dump_path) is None
+                    self.command.path = None
+
+    def test_empty_dict_metadata_does_not_bypass_validation(self, *args):
+        """An empty {} metadata dict must not skip the engine/validator checks
+        (regression #06)."""
+        self.command.storage.read_file.return_value = Mock(read=lambda: "{}")
+        with pytest.raises(CommandError):
+            self.command._check_metadata("backup.dump")
+
+        # Control: a matching non-empty dict passes.
+        metadata = {"engine": settings.DATABASES["default"]["ENGINE"]}
+        self.command.storage.read_file.return_value = Mock(read=lambda: json.dumps(metadata))
+        self.command._check_metadata("backup.dump")
+
+    def test_storage_metadata_handle_is_closed(self, *args):
+        """The metadata sidecar handle read from storage must be released
+        (regression #12)."""
+        metadata = {"engine": settings.DATABASES["default"]["ENGINE"]}
+        metadata_file = BytesIO(json.dumps(metadata).encode())
+        self.command.storage.read_file.return_value = metadata_file
+        self.command._check_metadata("backup.dump")
+        assert metadata_file.closed
 
 
 class DbrestoreConnectorOverrideTest(TestCase):
@@ -420,3 +491,26 @@ class DbrestoreConnectorOverrideTest(TestCase):
         mock_input.assert_called()
         # Verify the configured connector was never built, we quit before restoring
         mock_get_connector.assert_called_once_with("default", connector_path="my.broken.Connector")
+
+    @patch("dbbackup.management.commands.dbrestore.get_connector")
+    @patch("builtins.input", return_value="")
+    def test_connector_fallback_enter_accepts_default(self, mock_input, mock_get_connector):
+        """A bare Enter at the connector fallback prompt accepts the default
+        [Y/n] answer instead of aborting (regression #07)."""
+        self.command.interactive = True
+        # Setup metadata with a specific connector that fails to import
+        metadata = {"engine": settings.DATABASES["default"]["ENGINE"], "connector": "my.broken.Connector"}
+        self.command.storage.read_file.return_value = Mock(read=lambda: json.dumps(metadata))
+
+        # Mock default connector
+        mock_default_connector = Mock()
+        mock_get_connector.side_effect = [ImportError("No module named 'my.broken'"), mock_default_connector]
+
+        with patch.dict(dbbackup_settings.CUSTOM_CONNECTOR_MAPPING, {"test.engine": "my.broken.Connector"}):
+            # Must not raise SystemExit on empty input.
+            self.command._restore_backup()
+
+        # Verify input was called and the default connector was used
+        mock_input.assert_called()
+        mock_get_connector.assert_called_with("default")
+        assert self.command.connector == mock_default_connector

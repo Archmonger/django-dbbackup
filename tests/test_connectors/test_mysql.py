@@ -123,6 +123,46 @@ class MysqlDumpConnectorTest(TestCase):
         assert " --ignore-table=db.foo" in mock_dump_cmd.call_args[0][0]
         assert " --ignore-table=db.bar" in mock_dump_cmd.call_args[0][0]
 
+    def test_create_dump_quotes_name_user_and_exclude(self, mock_dump_cmd):
+        """NAME, USER and --ignore-table values must reach mysqldump as single
+        arguments: a space must not split them and an embedded option must not
+        be injected."""
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "my db"
+        connector.settings["USER"] = "admin --skip-ssl"
+        connector.exclude = ("my table",)
+        connector.create_dump()
+
+        args = split(mock_dump_cmd.call_args[0][0])
+        assert "my db" in args, f'NAME "my db" was split: {args}'
+        assert "--skip-ssl" not in args, f"USER injected option: {args}"
+        assert "--ignore-table=my db.my table" in args, f"excluded table split: {args}"
+
+    def test_create_dump_user_with_apostrophe_does_not_crash(self, mock_dump_cmd):
+        """A legal MySQL username containing an apostrophe must not raise
+        ValueError while building/splitting the command."""
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "db"
+        connector.settings["USER"] = "o'connor"
+        connector.create_dump()
+
+        args = split(mock_dump_cmd.call_args[0][0])  # must not raise
+        assert "--user=o'connor" in args
+
+    @patch(
+        "dbbackup.db.mysql.MysqlDumpConnector.run_command",
+        return_value=(BytesIO(), BytesIO()),
+    )
+    def test_restore_dump_quotes_name_and_user(self, mock_dump_cmd, mock_restore_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "my db"
+        connector.settings["USER"] = "admin --skip-ssl"
+        connector.restore_dump(BytesIO(b"dump"))
+
+        args = split(mock_restore_cmd.call_args[0][0])
+        assert "my db" in args
+        assert "--skip-ssl" not in args
+
     @patch(
         "dbbackup.db.mysql.MysqlDumpConnector.run_command",
         return_value=(BytesIO(), BytesIO()),

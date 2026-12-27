@@ -3,6 +3,7 @@ Utils for handle files.
 """
 
 import contextlib
+import inspect
 import logging
 import string
 from datetime import datetime, timezone
@@ -21,19 +22,19 @@ def get_storage(path=None, options=None):
                  class. If empty settings.STORAGES["dbbackup"] will be used.
     :type path: ``str``
 
-    :param options: Parameters for configure the storage, if empty
-                    settings.STORAGES["dbbackup"]["OPTIONS"] will be used.
+    :param options: Parameters for configure the storage. If empty,
+                    settings.STORAGES["dbbackup"]["OPTIONS"] will be used;
+                    otherwise these options take precedence over it.
     :type options: ``dict``
 
     :return: Storage configured
     :rtype: :class:`.Storage`
     """
     path = path or settings.STORAGE
-    options = options or settings.STORAGE_OPTIONS
     if not path:
         msg = 'You must specify a storage class using settings.STORAGES["dbbackup"] settings.'
         raise ImproperlyConfigured(msg)
-    return Storage(path, **options)
+    return Storage(path, **(options or {}))
 
 
 class StorageError(Exception):
@@ -57,18 +58,49 @@ class Storage:
         """
         Initialize a Django Storage instance with given options.
 
+        Explicit ``options`` take precedence over ``settings.STORAGE_OPTIONS``,
+        which is only used when no options are given.
+
         :param storage_path: Path to a Django Storage class with dot style
                              If ``None``, ``settings.STORAGES["dbbackup"]`` will
                              be used.
         :type storage_path: str
         """
         self._storage_path = storage_path or settings.STORAGE
-        options = options.copy()
-        options.update(settings.STORAGE_OPTIONS)
-        options = {key.lower(): value for key, value in options.items()}
+        if options:
+            options = {key.lower(): value for key, value in options.items()}
+        else:
+            # Settings options are only a fallback: merging them on top of the
+            # caller's options silently overrode explicit values and leaked
+            # backend-specific kwargs (e.g. an S3 ``bucket_name``) into other
+            # storage classes.
+            options = {key.lower(): value for key, value in settings.STORAGE_OPTIONS.items()}
         self.storageCls = get_storage_class(self._storage_path)
-        self.storage = self.storageCls(**options)
+        self.storage = self.storageCls(**self._backend_init_options(options))
         self.name = self.storageCls.__name__
+
+    def _backend_init_options(self, options):
+        """
+        Return ``options`` for the backend constructor, requesting overwrite
+        semantics from backends that support them.
+
+        Django's ``FileSystemStorage`` since 6.0 renames a file instead of
+        overwriting it when the target name already exists. Backup filenames
+        are deterministic -- the same generated name means the same backup
+        slot, keeping its ``<name>.metadata`` sidecar paired -- so overwrite
+        is requested unless the caller configured it explicitly.
+        """
+        if "allow_overwrite" in options:
+            return options
+        try:
+            # Inspect ``__init__`` directly: ``@deconstructible`` masks the
+            # class-level signature as ``(*args, **kwargs)``.
+            parameters = inspect.signature(self.storageCls.__init__).parameters
+        except (TypeError, ValueError):  # pragma: no cover
+            return options
+        if "allow_overwrite" in parameters:
+            return {**options, "allow_overwrite": True}
+        return options
 
     def __str__(self):
         return f"dbbackup-{self.storage.__str__()}"
@@ -81,8 +113,16 @@ class Storage:
         return [self._normalize_listed_name(name) for name in self.storage.listdir(path)[1]]
 
     def write_file(self, filehandle, filename):
+        """
+        Write ``filehandle`` to ``filename``.
+
+        :returns: The name the file was actually saved under, which a storage
+                  backend may alter (e.g. to avoid collisions), so callers can
+                  pair sidecar files such as ``<name>.metadata`` with the real
+                  backup name.
+        """
         self.logger.debug("Writing file %s", filename)
-        self.storage.save(name=filename, content=filehandle)
+        return self.storage.save(name=filename, content=filehandle)
 
     def read_file(self, filepath):
         self.logger.debug("Reading file %s", filepath)
@@ -127,23 +167,40 @@ class Storage:
         if content_type not in ("db", "media", None):
             msg = f"Bad content_type {content_type}, must be 'db', 'media', or None"
             raise TypeError(msg)
-        # TODO: Make better filter for include only backups
-        files = [f for f in self.list_directory() if utils.filename_to_datestring(f)]
-        # Exclude metadata files
-        files = [f for f in files if not f.endswith(".metadata")]
-        if encrypted is not None:
-            files = [f for f in files if (".gpg" in f) == encrypted]
-        if compressed is not None:
-            files = [f for f in files if (".gz" in f) == compressed]
-        if content_type == "media":
-            files = [f for f in files if ".tar" in f]
-        elif content_type == "db":
-            files = [f for f in files if ".tar" not in f]
+        # Only files whose name embeds a valid backup date are backups;
+        # unrelated files in the same directory (including ones whose digits
+        # only resemble the date format) are ignored.
+        files = []
+        for name in self.list_directory():
+            # Exclude metadata files
+            if name.endswith(".metadata"):
+                continue
+            parts = self._backup_filename_parts(name)
+            if parts is None:
+                continue
+            prefix, suffix = parts
+            tokens = self._extension_tokens(suffix)
+            if encrypted is not None and ("gpg" in tokens) != encrypted:
+                continue
+            if compressed is not None and ("gz" in tokens) != compressed:
+                continue
+            # Media backups use a "tar" extension token; checking tokens (not
+            # plain substrings) keeps hostnames such as "web.target.internal"
+            # from being misclassified.
+            is_media = "tar" in tokens
+            if content_type == "media" and not is_media:
+                continue
+            if content_type == "db" and is_media:
+                continue
+            if database and database not in name:
+                continue
+            if servername and (
+                not self._matches_name_component(prefix, servername) if prefix else servername not in name
+            ):
+                continue
+            files.append(name)
         if database:
-            files = [f for f in files if database in f]
             files = self._exclude_other_databases(files, database, servername)
-        if servername:
-            files = [f for f in files if servername in f]
         return files
 
     def get_latest_backup(
@@ -269,7 +326,13 @@ class Storage:
         :type keep_number: ``int`` or ``None``
         """
         if keep_number is None:
-            keep_number = settings.CLEANUP_KEEP if content_type == "db" else settings.CLEANUP_KEEP_MEDIA
+            # ``content_type=None`` covers database and media backups alike:
+            # use the general CLEANUP_KEEP limit instead of the (usually
+            # smaller) media one, which would silently delete database backups.
+            if content_type == "media":
+                keep_number = settings.CLEANUP_KEEP_MEDIA
+            else:
+                keep_number = settings.CLEANUP_KEEP
         keep_filter = settings.CLEANUP_KEEP_FILTER
         files = self.list_backups(
             encrypted=encrypted,
@@ -343,6 +406,73 @@ class Storage:
         return filtered
 
     @staticmethod
+    def _backup_filename_parts(filename):
+        """
+        Split ``filename`` around the backup date embedded in its name.
+
+        :param filename: A filename as listed by the storage backend.
+
+        :returns: A ``(prefix, suffix)`` tuple where ``prefix`` is the part
+                  before the date token (the database and server names,
+                  without the hyphens separating them) and ``suffix`` is the
+                  extension part after the date token (starting with ``.``),
+                  or ``None`` when the filename does not embed a *valid*
+                  date -- e.g. unrelated files whose digits only resemble the
+                  configured date format.
+        :rtype: ``tuple`` of ``str`` or ``None``
+        """
+        datestring = utils.filename_to_datestring(filename)
+        if datestring is None:
+            return None
+        try:
+            parsed_date = utils.filename_to_date(filename)
+        except ValueError:
+            # Older utils contract: raises when the digits match the date
+            # format but are not a valid calendar date/time.
+            return None
+        if parsed_date is None:
+            # The digits match the date format but are not a valid calendar
+            # date/time (e.g. "2026-99-99-999999")
+            return None
+        # ``filename_to_datestring`` returns the leftmost regex match while
+        # ``filename_to_date`` may parse a different (rightmost valid)
+        # candidate; split around the token actually parsed so the
+        # prefix/suffix stay consistent with the validity check.
+        token = parsed_date.strftime(settings.DATE_FORMAT)
+        start = filename.find(token)
+        if start < 0:  # pragma: no cover - defensive: exotic DATE_FORMAT
+            token, start = datestring, filename.find(datestring)
+        if start < 0:  # pragma: no cover - defensive, datestring comes from filename
+            return None
+        return filename[:start].rstrip("-"), filename[start + len(token) :]
+
+    @staticmethod
+    def _extension_tokens(suffix):
+        """
+        Return the dot-separated extension tokens of ``suffix``.
+
+        ``.db.gz.gpg`` becomes ``['db', 'gz', 'gpg']``; an empty suffix has
+        no tokens.
+        """
+        extension = suffix.lstrip(".")
+        return extension.split(".") if extension else []
+
+    @staticmethod
+    def _matches_name_component(prefix, value):
+        """
+        Whether ``value`` is a whole hyphen-separated component of ``prefix``.
+
+        ``prefix`` is the part of a backup filename before its date token,
+        e.g. ``foodb-web1`` for ``foodb-web1-2026-01-01-120000.db``. Whole
+        component matching avoids conflating ``app`` with ``app_analytics``
+        or ``web1`` with ``web10`` (plain substring matching did), while
+        still supporting hyphenated database names and FQDN server names.
+        """
+        return (
+            prefix == value or prefix.startswith(f"{value}-") or prefix.endswith(f"-{value}") or f"-{value}-" in prefix
+        )
+
+    @staticmethod
     def _filename_to_date_or_min(filename: str) -> datetime:
         file_date = utils.filename_to_date(filename)
         if file_date is None:
@@ -357,7 +487,9 @@ class Storage:
             return name
 
         normalized_location = location.replace("\\", "/").strip("/")
-        normalized_name = name.replace("\\", "/")
+        # Backends may list absolute paths: strip the leading slash from the
+        # name too, so e.g. location "/dev" matches listed "/dev/file".
+        normalized_name = name.replace("\\", "/").lstrip("/")
         prefix = f"{normalized_location}/"
         if normalized_location and normalized_name.startswith(prefix):
             return normalized_name[len(prefix) :]

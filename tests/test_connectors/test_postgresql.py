@@ -1,10 +1,12 @@
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.parse import unquote, urlsplit
 
 from django.db import DatabaseError
 from django.test import TestCase
 
+from dbbackup.db.base import _split_command
 from dbbackup.db.exceptions import CommandConnectorError
 from dbbackup.db.postgresql import (
     PgDumpBinaryConnector,
@@ -15,6 +17,22 @@ from dbbackup.db.postgresql import (
     _identity_prelude_from_text_dump,
     parse_postgres_settings,
 )
+
+
+def _positionals(argv):
+    """Return the positional arguments of *argv*, skipping flag values."""
+    positionals = []
+    index = 1
+    while index < len(argv):
+        if argv[index] in ("--set", "-f", "-t", "--file"):
+            index += 2
+            continue
+        if argv[index].startswith("-"):
+            index += 1
+            continue
+        positionals.append(argv[index])
+        index += 1
+    return positionals
 
 
 @patch(
@@ -82,8 +100,9 @@ class PgDumpConnectorTest(TestCase):
         self.connector.restore_options = ["--echo-errors", "--quiet"]
         self.connector.restore_dump(BytesIO(b"SELECT 1;"))
         cmd = mock_run_command.call_args[0][0]
-        assert cmd.index("--echo-errors") < cmd.rindex(" dbname")
-        assert cmd.index("--quiet") < cmd.rindex(" dbname")
+        assert " --echo-errors --quiet" in cmd
+        assert "--dbname=postgresql://hostname/dbname" in cmd
+        assert not cmd.rstrip().endswith(" dbname")
 
     def test_create_dump_user(self, mock_dump_cmd):
         # Without
@@ -108,6 +127,40 @@ class PgDumpConnectorTest(TestCase):
         self.connector.create_dump()
         assert " --exclude-table-data=foo" in mock_dump_cmd.call_args[0][0]
         assert " --exclude-table-data=bar" in mock_dump_cmd.call_args[0][0]
+
+    def test_create_dump_quotes_schemas_and_exclude(self, mock_dump_cmd):
+        """Regression #08: schemas and exclude values with spaces or quotes
+        survive the shell-style command splitting as single arguments."""
+        self.connector.schemas = ["my schema"]
+        self.connector.exclude = ["o'reilly", "my table"]
+        self.connector.create_dump()
+        argv = _split_command(mock_dump_cmd.call_args[0][0])
+        assert "my schema" in argv
+        assert "--exclude-table-data=o'reilly" in argv
+        assert "--exclude-table-data=my table" in argv
+
+    def test_create_dump_if_exists_requires_clean(self, mock_dump_cmd):
+        """Regression #02: pg_dump rejects --if-exists without --clean."""
+        # Without drop, --if-exists must not be emitted
+        self.connector.drop = False
+        self.connector.create_dump()
+        command = mock_dump_cmd.call_args[0][0]
+        assert " --clean" not in command
+        assert " --if-exists" not in command
+
+        # With drop, --clean and --if-exists travel together
+        self.connector.drop = True
+        self.connector.create_dump()
+        command = mock_dump_cmd.call_args[0][0]
+        assert " --clean" in command
+        assert " --if-exists" in command
+
+        # An explicit if_exists=False removes --if-exists even with --clean
+        self.connector.if_exists = False
+        self.connector.create_dump()
+        command = mock_dump_cmd.call_args[0][0]
+        assert " --clean" in command
+        assert " --if-exists" not in command
 
     def test_create_dump_drop(self, mock_dump_cmd):
         # Without
@@ -166,7 +219,9 @@ class PgDumpConnectorTest(TestCase):
         return_value=(BytesIO(), BytesIO()),
     )
     def test_restore_dump_schema(self, mock_dump_cmd, mock_restore_cmd):
-        # Without
+        # Regression #04: psql has no schema filter (its -n is --no-readline,
+        # which takes no argument), so the restore command never carries -n;
+        # the schema selection happens at dump time.
         dump = self.connector.create_dump()
         self.connector.restore_dump(dump)
         assert " -n " not in mock_restore_cmd.call_args[0][0]
@@ -174,13 +229,41 @@ class PgDumpConnectorTest(TestCase):
         self.connector.schemas = ["public"]
         dump = self.connector.create_dump()
         self.connector.restore_dump(dump)
-        assert " -n public" in mock_restore_cmd.call_args[0][0]
+        assert " -n " not in mock_restore_cmd.call_args[0][0]
         # With several
         self.connector.schemas = ["public", "foo"]
         dump = self.connector.create_dump()
         self.connector.restore_dump(dump)
-        assert " -n public" in mock_restore_cmd.call_args[0][0]
-        assert " -n foo" in mock_restore_cmd.call_args[0][0]
+        assert " -n " not in mock_restore_cmd.call_args[0][0]
+
+    @patch(
+        "dbbackup.db.postgresql.PgDumpConnector.run_command",
+        return_value=(BytesIO(), BytesIO()),
+    )
+    def test_restore_dump_has_no_positional_dbname(self, mock_dump_cmd, mock_restore_cmd):
+        """Regression #03: psql consumes a leftover positional NAME as the
+        login username when the --dbname= URI carries no user. The database
+        name already travels in the URI, so no positional may be repeated."""
+        self.connector.settings["USER"] = ""
+        dump = self.connector.create_dump()
+        self.connector.restore_dump(dump)
+        argv = _split_command(mock_restore_cmd.call_args[0][0])
+        assert any(arg.startswith("--dbname=postgresql://") for arg in argv)
+        assert _positionals(argv) == []
+
+    @patch(
+        "dbbackup.db.postgresql.PgDumpConnector.run_command",
+        return_value=(BytesIO(), BytesIO()),
+    )
+    def test_restore_dump_without_name_setting(self, mock_dump_cmd, mock_restore_cmd):
+        """Regression #03: a service-only configuration without a NAME setting
+        must not raise KeyError."""
+        self.connector.settings.pop("NAME", None)
+        self.connector.settings["USER"] = ""
+        dump = self.connector.create_dump()
+        self.connector.restore_dump(dump)
+        argv = _split_command(mock_restore_cmd.call_args[0][0])
+        assert _positionals(argv) == []
 
     def test_create_dump_password_excluded(self, mock_dump_cmd):
         self.connector.settings["PASSWORD"] = "secret"
@@ -278,36 +361,56 @@ class PgDumpBinaryConnectorTest(TestCase):
     def test_create_dump_if_exists(self, mock_run_command):
         dump = self.connector.create_dump()
 
-        # Default now includes --if-exists even without --clean
-        self.connector.drop = False
-        self.connector.restore_dump(dump)
-        cmd_args = mock_run_command.call_args[0][0]
-        assert " --clean" not in cmd_args
-        assert " --if-exists" in cmd_args
-
-        # Disabling if_exists explicitly should remove the flag (when drop=False)
-        self.connector.if_exists = False
+        # Regression #02: pg_restore rejects --if-exists without --clean, so
+        # --if-exists must not be emitted when drop=False (dbrestore --no-drop).
         self.connector.drop = False
         self.connector.restore_dump(dump)
         cmd_args = mock_run_command.call_args[0][0]
         assert " --clean" not in cmd_args
         assert " --if-exists" not in cmd_args
 
-    def test_clean_automatically_enables_if_exists(self, mock_run_command):
-        """Test that --if-exists is automatically added when using --clean to prevent identity column errors."""
-        dump = self.connector.create_dump()
-
-        # When drop=True (which adds --clean), --if-exists should be automatically added even if disabled
+        # With drop and if_exists both enabled, the flags travel together.
         self.connector.drop = True
-        self.connector.if_exists = False  # Explicitly set to False
+        self.connector.if_exists = True
         self.connector.restore_dump(dump)
         cmd_args = mock_run_command.call_args[0][0]
         assert " --clean" in cmd_args
         assert " --if-exists" in cmd_args
 
+        # Disabling if_exists explicitly should remove the flag even with --clean
+        self.connector.if_exists = False
+        self.connector.drop = True
+        self.connector.restore_dump(dump)
+        cmd_args = mock_run_command.call_args[0][0]
+        assert " --clean" in cmd_args
+        assert " --if-exists" not in cmd_args
+
+    def test_if_exists_requires_clean(self, mock_run_command):
+        """Regression #02: --if-exists is only emitted together with --clean.
+
+        pg_dump and pg_restore abort with "option --if-exists requires option
+        -c/--clean", so an explicit if_exists=False must be honored even when
+        drop=True adds --clean.
+        """
+        dump = self.connector.create_dump()
+
+        # When drop=True and if_exists=True, --clean and --if-exists travel together
+        self.connector.drop = True
+        self.connector.if_exists = True
+        self.connector.restore_dump(dump)
+        cmd_args = mock_run_command.call_args[0][0]
+        assert " --clean" in cmd_args
+        assert " --if-exists" in cmd_args
+
+        # An explicit if_exists=False removes --if-exists even with --clean
+        self.connector.if_exists = False
+        self.connector.restore_dump(dump)
+        cmd_args = mock_run_command.call_args[0][0]
+        assert " --clean" in cmd_args
+        assert " --if-exists" not in cmd_args
+
         # When drop=False and if_exists=False, --if-exists should not be added
         self.connector.drop = False
-        self.connector.if_exists = False
         self.connector.restore_dump(dump)
         cmd_args = mock_run_command.call_args[0][0]
         assert " --clean" not in cmd_args
@@ -333,6 +436,16 @@ class PgDumpBinaryConnectorTest(TestCase):
         cmd_args = mock_run_command.call_args[0][0]
         assert "--no-owner --no-privileges" in cmd_args
         assert cmd_args.index("--no-owner") < cmd_args.index("--dbname=")
+
+    def test_restore_dump_quotes_pg_options_list(self, mock_run_command):
+        """Regression #08: list pg_options items are each quoted, so a value
+        with spaces survives the shell-style command splitting as one token."""
+        dump = self.connector.create_dump()
+        self.connector.pg_options = ["--table", "my table"]
+        self.connector.restore_dump(dump)
+        argv = _split_command(mock_run_command.call_args[0][0])
+        assert "--table" in argv
+        assert "my table" in argv
 
     def test_restore_prefix(self, mock_run_command):
         dump = self.connector.create_dump()
@@ -597,7 +710,9 @@ class IdentityColumnRestoreTest(TestCase):
             b"ALTER TABLE IF EXISTS public.t ALTER COLUMN id DROP IDENTITY IF EXISTS;\n"
         )
         command = mock_run_command.call_args[0][0]
-        assert "-f /tmp/prelude.sql -f - dbname" in command
+        # Regression #03: the database name travels in the --dbname= URI only.
+        assert "-f /tmp/prelude.sql -f -" in command
+        assert " dbname" not in command
         assert mock_run_command.call_args[1]["stdin"] is dump
 
     @patch("dbbackup.db.postgresql.PgDumpConnector.run_command")
@@ -614,7 +729,9 @@ class IdentityColumnRestoreTest(TestCase):
 
         command = mock_run_command.call_args[0][0]
         assert "-f " not in command
-        assert command.strip().endswith(" dbname")
+        # Regression #03: no positional database name; the URI carries it.
+        assert "--dbname=postgresql://hostname/dbname" in command
+        assert " dbname" not in command
 
     @patch("dbbackup.db.postgresql.PgDumpConnector.run_command")
     def test_restore_text_dump_ignores_malicious_identifier_in_clean_section(
@@ -633,7 +750,9 @@ class IdentityColumnRestoreTest(TestCase):
 
         command = mock_run_command.call_args[0][0]
         assert "-f " not in command
-        assert command.strip().endswith(" dbname")
+        # Regression #03: no positional database name; the URI carries it.
+        assert "--dbname=postgresql://hostname/dbname" in command
+        assert " dbname" not in command
 
     @patch("dbbackup.db.postgresql._identity_prelude_file")
     @patch("dbbackup.db.postgresql.PgDumpConnector.run_command")
@@ -652,7 +771,9 @@ class IdentityColumnRestoreTest(TestCase):
         self.connector.restore_dump(dump)
 
         command = mock_run_command.call_args[0][0]
-        assert "-f /tmp/prelude.sql -f - dbname" in command
+        # Regression #03: the database name travels in the --dbname= URI only.
+        assert "-f /tmp/prelude.sql -f -" in command
+        assert " dbname" not in command
 
     @patch("dbbackup.db.postgresql._identity_prelude_file")
     @patch("dbbackup.db.postgresql.PgDumpConnector.run_command")
@@ -670,7 +791,9 @@ class IdentityColumnRestoreTest(TestCase):
         self.connector.restore_dump(dump)
 
         command = mock_run_command.call_args[0][0]
-        assert "-f /tmp/prelude.sql -f - dbname" in command
+        # Regression #03: the database name travels in the --dbname= URI only.
+        assert "-f /tmp/prelude.sql -f -" in command
+        assert " dbname" not in command
         assert "--single-transaction" not in command
 
     def test_build_pg_restore_sql_cmd_without_drop(self):
@@ -1156,6 +1279,33 @@ class PgDumpGisConnectorTest(TestCase):
         assert '"CREATE EXTENSION IF NOT EXISTS postgis;"' in mock_dump_cmd.call_args[0][0]
         assert "--username=foo" in mock_dump_cmd.call_args[0][0]
 
+    def test_enable_postgis_targets_settings_name(self, mock_dump_cmd):
+        """Regression #01: without --dbname psql connects to the database
+        named after the ADMIN_USER role, so PostGIS would be enabled in the
+        wrong database. The target NAME must be passed explicitly."""
+        self.connector.settings["ADMIN_USER"] = "postgres"
+        self.connector.settings["NAME"] = "target_gis_db"
+        self.connector._enable_postgis()
+        argv = _split_command(mock_dump_cmd.call_args[0][0])
+        assert "--dbname=target_gis_db" in argv
+
+    def test_enable_postgis_without_name(self, mock_dump_cmd):
+        """Regression #01: without a NAME setting no --dbname is invented."""
+        self.connector.settings["ADMIN_USER"] = "postgres"
+        self.connector.settings.pop("NAME", None)
+        self.connector._enable_postgis()
+        command = mock_dump_cmd.call_args[0][0]
+        assert "--dbname=" not in command
+
+    def test_enable_postgis_strips_ipv6_brackets(self, mock_dump_cmd):
+        """Regression #07: the URI brackets around an IPv6 host are URI-only
+        syntax; psql --host wants the bare address."""
+        self.connector.settings["ADMIN_USER"] = "postgres"
+        self.connector.settings["HOST"] = "[2001:db8::1234]"
+        self.connector._enable_postgis()
+        argv = _split_command(mock_dump_cmd.call_args[0][0])
+        assert "--host=2001:db8::1234" in argv
+
     def test_enable_postgis_host(self, mock_dump_cmd):
         self.connector.settings["ADMIN_USER"] = "foo"
         # Without
@@ -1357,6 +1507,79 @@ class CreatePostgresDbNameAndEnvTest(TestCase):
 
         assert cmd_part == "--dbname=postgresql://testuser@[2001:db8::1234]:5432/testdb"
         assert env == {}
+
+    def test_function_brackets_bare_ipv6_host(self):
+        """Regression #07: a bare IPv6 HOST (as Django/psycopg carry it) is
+        bracketed in the URI hostspec, keeping host and port parseable."""
+        connector = Mock()
+        connector.settings = {
+            "HOST": "2001:db8::1234",
+            "PORT": 5432,
+            "NAME": "testdb",
+            "USER": "testuser",
+        }
+
+        cmd_part, env = parse_postgres_settings(connector)
+
+        assert cmd_part == "--dbname=postgresql://testuser@[2001:db8::1234]:5432/testdb"
+        parsed = urlsplit(cmd_part.split("=", 1)[1])
+        assert parsed.hostname == "2001:db8::1234"
+        assert parsed.port == 5432
+        assert env == {}
+        # The bracketed host survives the shell-style splitting as one token.
+        assert _split_command(f"pg_dump {cmd_part}") == ["pg_dump", cmd_part]
+
+    def test_function_percent_encodes_dbname(self):
+        """Regression #05: NAME is percent-encoded into the libpq URI so
+        URI-reserved characters cannot corrupt it."""
+        connector = Mock()
+        connector.settings = {
+            "HOST": "localhost",
+            "PORT": 5432,
+            "NAME": "my db?#100%",
+            "USER": "testuser",
+        }
+
+        cmd_part, env = parse_postgres_settings(connector)
+
+        assert cmd_part == "--dbname=postgresql://testuser@localhost:5432/my%20db%3F%23100%25"
+        parsed = urlsplit(cmd_part.split("=", 1)[1])
+        assert unquote(parsed.path) == "/my db?#100%"
+        assert parsed.query == ""
+        assert parsed.fragment == ""
+        assert env == {}
+        # The encoded name survives the shell-style splitting as one argument
+        assert len(_split_command(f"pg_dump {cmd_part}")) == 2
+
+    def test_function_dbname_with_quote_survives_shell_split(self):
+        """Regression #05: a quote in NAME must not crash the command splitting."""
+        connector = Mock()
+        connector.settings = {"HOST": "localhost", "NAME": "o'db", "USER": "u"}
+
+        cmd_part, _ = parse_postgres_settings(connector)
+
+        assert _split_command(f"pg_dump {cmd_part}") == [
+            "pg_dump",
+            "--dbname=postgresql://u@localhost/o%27db",
+        ]
+
+    def test_function_encodes_slash_in_user(self):
+        """Regression #06: a '/' in USER must not terminate the URI authority
+        section (libpq would otherwise read host='corp' and lose the user)."""
+        connector = Mock()
+        connector.settings = {
+            "HOST": "localhost",
+            "PORT": 5432,
+            "NAME": "testdb",
+            "USER": "corp/alice",
+        }
+
+        cmd_part, _ = parse_postgres_settings(connector)
+
+        parsed = urlsplit(cmd_part.split("=", 1)[1])
+        assert parsed.hostname == "localhost"
+        assert parsed.username == "corp%2Falice"
+        assert parsed.path == "/testdb"
 
     def test_function_defaults_none_host_to_localhost(self):
         """Test function defaults an unset HOST value to localhost"""

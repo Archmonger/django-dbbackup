@@ -381,6 +381,153 @@ class SqliteConnectorForeignKeyTest(TransactionTestCase):
             cursor.execute('DROP TABLE "b_parent"')
 
 
+class SqliteConnectorRegressionTest(TestCase):
+    """Regressions for _write_dump schema fidelity."""
+
+    @staticmethod
+    def _restore_into_fresh_db(dump_sql):
+        """Execute a dump against a fresh in-memory database, statement by
+        statement, and collect sqlite errors. Returns (fresh_conn, errors)."""
+        import sqlite3
+
+        fresh = sqlite3.connect(":memory:")
+        errors = []
+        buf = ""
+        for line in dump_sql.splitlines(keepends=True):
+            buf += line
+            if sqlite3.complete_statement(buf):
+                try:
+                    fresh.execute(buf)
+                except sqlite3.Error as err:
+                    errors.append(f"{err} :: {buf.strip()[:100]}")
+                buf = ""
+        return fresh, errors
+
+    def test_create_table_ddl_roundtrips_without_mangling(self):
+        """-- comments, multiline column clauses and DEFAULT 'CREATE TABLE'
+        literals must survive the dump, and CREATE UNIQUE INDEX must gain
+        IF NOT EXISTS."""
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """CREATE TABLE t_comment (
+    id INTEGER PRIMARY KEY, -- pk comment
+    label TEXT DEFAULT 'CREATE TABLE'
+)"""
+            )
+            cursor.execute(
+                """CREATE TABLE t_multiline (
+    id INTEGER PRIMARY KEY,
+    val TEXT
+    NOT NULL
+)"""
+            )
+            cursor.execute("CREATE UNIQUE INDEX idx_t_multiline_val ON t_multiline(val)")
+            cursor.execute("INSERT INTO t_comment VALUES (1, 'hello')")
+            cursor.execute("INSERT INTO t_multiline VALUES (1, 'hi')")
+
+        dump_sql = SqliteConnector().create_dump().read().decode("utf-8")
+
+        fresh, errors = self._restore_into_fresh_db(dump_sql)
+        try:
+            assert not errors, f"Restore errors from mangled DDL: {errors}"
+
+            tables = {r[0] for r in fresh.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert "t_comment" in tables
+
+            label_default = next(col[4] for col in fresh.execute("PRAGMA table_info(t_comment)") if col[1] == "label")
+            assert label_default == "'CREATE TABLE'", f"DEFAULT literal corrupted: {label_default!r}"
+
+            val_col = next(col for col in fresh.execute("PRAGMA table_info(t_multiline)") if col[1] == "val")
+            assert val_col[2] == "TEXT" and val_col[3] == 1, f"Multiline column corrupted: {val_col!r}"
+
+            assert fresh.execute("SELECT * FROM t_comment").fetchall() == [(1, "hello")]
+            assert fresh.execute("SELECT * FROM t_multiline").fetchall() == [(1, "hi")]
+        finally:
+            fresh.close()
+
+        assert "CREATE UNIQUE INDEX IF NOT EXISTS" in dump_sql
+
+    def test_fts5_virtual_table_roundtrip_preserves_rows_and_integrity(self):
+        """Shadow tables must not be dumped, and the virtual table's rowids
+        must be preserved so restore neither duplicates rows nor corrupts the
+        FTS index."""
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE VIRTUAL TABLE fts_docs_reg USING fts5(title)")
+            cursor.execute("INSERT INTO fts_docs_reg VALUES ('first')")
+            cursor.execute("INSERT INTO fts_docs_reg VALUES ('second')")
+            cursor.execute("DELETE FROM fts_docs_reg WHERE title = 'first'")
+            orig_rows = cursor.execute("SELECT rowid, title FROM fts_docs_reg ORDER BY rowid").fetchall()
+        assert orig_rows == [(2, "second")]
+
+        dump_sql = SqliteConnector().create_dump().read().decode("utf-8")
+        # Shadow tables must never appear in the dump.
+        for shadow in (
+            "fts_docs_reg_content",
+            "fts_docs_reg_data",
+            "fts_docs_reg_idx",
+            "fts_docs_reg_docsize",
+            "fts_docs_reg_config",
+        ):
+            assert f'INTO "{shadow}"' not in dump_sql
+
+        fresh, errors = self._restore_into_fresh_db(dump_sql)
+        try:
+            assert not errors, errors
+            restored_rows = fresh.execute("SELECT rowid, title FROM fts_docs_reg ORDER BY rowid").fetchall()
+            assert restored_rows == orig_rows
+            # Raises DatabaseError when the FTS index is corrupt.
+            fresh.execute("INSERT INTO fts_docs_reg(fts_docs_reg) VALUES('integrity-check')")
+        finally:
+            fresh.close()
+
+    def test_restore_inside_transaction_preserves_cascade_children(self):
+        """Inside transaction.atomic() foreign keys cannot be disabled and
+        defer_foreign_keys does not suppress ON DELETE CASCADE; dumping
+        parents before children must keep restored child rows alive."""
+        with connection.cursor() as cursor:
+            cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.execute('CREATE TABLE "b_parent_reg" (id INTEGER PRIMARY KEY, name TEXT)')
+            cursor.execute(
+                'CREATE TABLE "a_child_reg" ('
+                "  id INTEGER PRIMARY KEY, "
+                '  parent_id INTEGER REFERENCES "b_parent_reg"(id) ON DELETE CASCADE'
+                ")"
+            )
+            cursor.execute("INSERT INTO \"b_parent_reg\" VALUES (1, 'orig')")
+            cursor.execute('INSERT INTO "a_child_reg" VALUES (10, 1)')
+
+        connector = SqliteConnector()
+        dump = connector.create_dump()
+
+        with transaction.atomic():
+            connector.restore_dump(dump)
+
+        with connection.cursor() as cursor:
+            assert cursor.execute('SELECT * FROM "b_parent_reg"').fetchall() == [(1, "orig")]
+            assert cursor.execute('SELECT * FROM "a_child_reg"').fetchall() == [(10, 1)]
+
+    def test_exclude_skips_indexes_and_triggers_of_excluded_tables(self):
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE kept_table_reg (id INTEGER PRIMARY KEY, val TEXT)")
+            cursor.execute("CREATE TABLE excluded_table_reg (id INTEGER PRIMARY KEY, val TEXT)")
+            cursor.execute("CREATE INDEX idx_excluded_reg_val ON excluded_table_reg(val)")
+            cursor.execute("CREATE TRIGGER trg_excluded_reg AFTER INSERT ON excluded_table_reg BEGIN SELECT 1; END")
+
+        connector = SqliteConnector()
+        connector.exclude = ["excluded_table_reg"]
+        dump_sql = connector.create_dump().read().decode("utf-8")
+
+        assert "excluded_table_reg" not in dump_sql
+        fresh, errors = self._restore_into_fresh_db(dump_sql)
+        try:
+            assert not errors, f"Excluded-table schema objects leaked into dump: {errors}"
+            tables = {r[0] for r in fresh.execute("SELECT name FROM sqlite_master")}
+            assert "kept_table_reg" in tables
+            assert "excluded_table_reg" not in tables
+        finally:
+            fresh.close()
+
+
 class SqliteBackupConnectorTest(TransactionTestCase):
     def test_create_dump(self):
         connector = SqliteBackupConnector()
@@ -423,6 +570,18 @@ class SqliteBackupConnectorTest(TransactionTestCase):
 
         with self.assertRaises(RestoreError):
             connector.restore_dump(BytesIO(b"not a database"))
+
+    def test_restore_dump_with_empty_dump_raises_and_keeps_database(self):
+        """A 0-byte dump (truncated download) must raise RestoreError instead
+        of silently wiping the database: sqlite3 treats an empty file as a
+        valid empty database."""
+        connector = SqliteBackupConnector()
+        CharModel.objects.create(field="important_production_row")
+
+        with self.assertRaises(RestoreError):
+            connector.restore_dump(BytesIO(b""))
+
+        assert CharModel.objects.count() == 1
 
     def test_restore_dump_with_open_write_transaction_raises(self):
         connector = SqliteBackupConnector()

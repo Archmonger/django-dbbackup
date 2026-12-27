@@ -45,6 +45,35 @@ class BaseDbBackupCommandSetLoggerLevelTest(TestCase):
         self.command._set_logger_level()
         assert self.command.logger.level > logging.ERROR
 
+    def test_file_handler_level_not_mutated(self, *args):
+        """_set_logger_level must adjust the console StreamHandler only and
+        never a FileHandler, which subclasses StreamHandler (regression #14)."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "dbbackup.log")
+            file_handler = logging.FileHandler(log_path)
+            file_handler.setLevel(logging.INFO)
+            console_handler = logging.StreamHandler()
+            console_handler.setLevel(logging.INFO)
+
+            original_handlers = self.command.logger.handlers[:]
+            original_level = self.command.logger.level
+            try:
+                self.command.logger.handlers = [file_handler, console_handler]
+                self.command.quiet = True
+                self.command.verbosity = 1
+                self.command._set_logger_level()
+
+                # The file handler keeps its own level; only the console
+                # handler is silenced.
+                assert file_handler.level == logging.INFO
+                assert console_handler.level == 60
+            finally:
+                self.command.logger.handlers = original_handlers
+                self.command.logger.setLevel(original_level)
+                file_handler.close()
+
 
 class BaseDbBackupCommandMethodsTest(TestCase):
     def setUp(self):

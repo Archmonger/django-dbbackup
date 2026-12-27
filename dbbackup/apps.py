@@ -17,4 +17,8 @@ class DbbackupConfig(AppConfig):
     default_auto_field = "django.db.models.AutoField"
 
     def ready(self):
+        # Import the checks module so the dbbackup system checks (W001-W008)
+        # are registered with Django's check framework.
+        from dbbackup import checks  # noqa: F401
+
         log.load()

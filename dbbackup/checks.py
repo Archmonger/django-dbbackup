@@ -71,7 +71,7 @@ def _check_filename_template(filename_template, check_code, content_type) -> lis
             "extension": "dump",
             "content_type": content_type,
         }
-        filename_template = filename_template(params)
+        filename_template = filename_template(**params)
 
     if isinstance(filename_template, str) and "/" in filename_template:
         return [check_code]

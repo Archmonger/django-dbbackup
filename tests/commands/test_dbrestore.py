@@ -155,18 +155,26 @@ class DbrestoreCommandRestoreBackupTest(TransactionTestCase):
         mock_get_connector.return_value = PgDumpConnector()
         mock_restore_dump.return_value = True
 
-        mock_file = File(get_dump())
-        HANDLED_FILES["written_files"].append((self.command.filename, mock_file))
+        # _restore_backup releases the backup file handle after restoring,
+        # so seed a fresh file for every call.
+        def seed_backup_file():
+            fresh_file = File(get_dump())
+            HANDLED_FILES["written_files"] = [(self.command.filename, fresh_file)]
+            return fresh_file
+
+        seed_backup_file()
 
         with self.assertLogs("dbbackup.command", "INFO") as cm:
             # Without
             self.command.path = None
+            seed_backup_file()
             self.command._restore_backup()
             assert self.command.connector.schemas == []
 
             # With
             self.command.path = None
             self.command.schemas = ["public"]
+            seed_backup_file()
             self.command._restore_backup()
             assert self.command.connector.schemas == ["public"]
             assert "INFO:dbbackup.command:Restoring schemas: ['public']" in cm.output
@@ -174,12 +182,56 @@ class DbrestoreCommandRestoreBackupTest(TransactionTestCase):
             # With multiple
             self.command.path = None
             self.command.schemas = ["public", "other"]
+            last_file = seed_backup_file()
             self.command._restore_backup()
             assert self.command.connector.schemas == ["public", "other"]
             assert "INFO:dbbackup.command:Restoring schemas: ['public', 'other']" in cm.output
 
         mock_get_connector.assert_called_with("default")
-        mock_restore_dump.assert_called_with(mock_file)
+        mock_restore_dump.assert_called_with(last_file)
+
+    def test_local_restore_closes_input_handle(self, *args):
+        """The local backup file handle must be released after restoring (regression #12)."""
+        temp_dump = get_dump()
+        dump_path = mktemp()
+        with open(dump_path, "wb") as dump:
+            copyfileobj(temp_dump, dump)
+        self.command.path = dump_path
+
+        opened_handles = []
+        real_read_local_file = self.command.read_local_file
+
+        def tracking_read_local_file(path):
+            handle = real_read_local_file(path)
+            opened_handles.append(handle)
+            return handle
+
+        with patch.object(self.command, "read_local_file", side_effect=tracking_read_local_file):
+            self.command._restore_backup()
+
+        assert opened_handles, "read_local_file was not called"
+        assert all(handle.closed for handle in opened_handles)
+
+    @patch("dbbackup.management.commands.dbrestore.post_restore.send")
+    @patch("dbbackup.management.commands.dbrestore.get_connector")
+    @patch("dbbackup.management.commands.dbrestore.utils.uncompress_file")
+    def test_post_restore_filename_matches_pre_restore(
+        self, mock_uncompress, mock_get_connector, mock_post_send, *args
+    ):
+        """post_restore must report the same filename as pre_restore even when
+        uncompressing renames the file (regression #09)."""
+        self.command.path = None
+        self.command.uncompress = True
+        self.command.filename = "dir/backup.gz"
+        HANDLED_FILES["written_files"].append((self.command.filename, File(get_dump())))
+
+        mock_uncompress.return_value = (BytesIO(b"restored"), "backup")
+        mock_get_connector.return_value = Mock()
+
+        self.command._restore_backup()
+
+        post_kwargs = mock_post_send.call_args.kwargs
+        assert post_kwargs["filename"] == "dir/backup.gz"
 
 
 class MockFTPFile(BytesIO):
@@ -235,13 +287,30 @@ class DbrestoreCommandFTPFileTest(TestCase):
         dump_content = get_dump().read()
         ftp_file = MockFTPFile(dump_content)
 
-        # Mock the storage to return our FTP-like file
-        with patch.object(self.command.storage, "read_file", return_value=ftp_file):
+        # Mock the storage to return our FTP-like file. Real storage returns a
+        # fresh handle per read_file() call, and this backup has no metadata
+        # sidecar, so the metadata read must not hand back the same object.
+        def fake_read_file(name, *args, **kwargs):
+            if name.endswith(".metadata"):
+                raise FileNotFoundError(name)
+            return ftp_file
+
+        with patch.object(self.command.storage, "read_file", side_effect=fake_read_file):
             # Ensure the backup filename exists in storage
             HANDLED_FILES["written_files"].append((self.command.filename, File(BytesIO(dump_content))))
 
             # Set up command with PostgreSQL connector
             self.command.connector = mock_connector
+
+            # The backup handle is closed after restore_dump returns, so
+            # capture the content while the file is still open.
+            captured_content = {}
+
+            def capture_restore_dump(fileobj):
+                fileobj.seek(0)
+                captured_content["data"] = fileobj.read()
+
+            mock_connector.restore_dump.side_effect = capture_restore_dump
 
             # This should not raise io.UnsupportedOperation: fileno when using external tools
             self.command.path = None
@@ -256,8 +325,31 @@ class DbrestoreCommandFTPFileTest(TestCase):
             # The file should be converted to a SpooledTemporaryFile with content
             assert called_file is not None
             # Verify content is preserved
-            called_file.seek(0)
-            assert called_file.read() == dump_content
+            assert captured_content["data"] == dump_content
+
+
+class DbrestoreCommandConnectionCloseTest(TestCase):
+    """dbrestore must close the connection of the database being restored."""
+
+    @patch("dbbackup.management.commands.dbrestore.connections")
+    @patch.object(DbrestoreCommand, "_restore_backup")
+    @patch("dbbackup.management.commands.dbrestore.get_storage")
+    def test_handle_closes_target_database_connection(
+        self, mock_get_storage, mock_restore_backup, mock_connections, *args
+    ):
+        """handle() must close connections[database_name], not the hardcoded
+        default connection (regression #03)."""
+        command = DbrestoreCommand()
+        command.stdout = DEV_NULL
+        secondary = {
+            **settings.DATABASES["default"],
+            "NAME": "secondary-not-connected.sqlite3",
+        }
+        with override_settings(DATABASES={"default": settings.DATABASES["default"], "secondary": secondary}):
+            command.handle(verbosity=0, database="secondary")
+
+        mock_connections.__getitem__.assert_called_with("secondary")
+        mock_connections.__getitem__.return_value.close.assert_called_once()
 
 
 class DbrestoreCommandGetDatabaseTest(TestCase):
@@ -554,6 +646,7 @@ class DbrestoreCommandRestoreOptionsTest(TransactionTestCase):
             ({"restore_suffix": "--no-privileges"}, "--restore-suffix"),
             ({"pg_options": "--no-owner"}, "--pg-options"),
         ):
+            HANDLED_FILES["written_files"] = [(utils.filename_generate("default"), File(get_dump()))]
             with (
                 warnings.catch_warnings(record=True) as caught,
                 patch.dict(

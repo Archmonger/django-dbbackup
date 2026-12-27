@@ -2,6 +2,8 @@
 List backups.
 """
 
+from django.core.management.base import CommandError
+
 from dbbackup import utils
 from dbbackup.management.commands._base import BaseDbBackupCommand, make_option
 from dbbackup.storage import get_storage
@@ -45,11 +47,22 @@ class Command(BaseDbBackupCommand):
             default=None,
             dest="encrypted",
         ),
-        make_option("-c", "--content-type", help="Filter by content type 'db' or 'media'"),
+        make_option(
+            "-c",
+            "--content-type",
+            help="Filter by content type 'db' or 'media'",
+            choices=("db", "media"),
+        ),
     )
 
     def handle(self, **options):
         self.quiet = options.get("quiet")
+        content_type = options.get("content_type")
+        if content_type is not None and content_type not in ("db", "media"):
+            # argparse `choices` rejects CLI input, but call_command() can
+            # bypass it; raise a proper CommandError instead of letting the
+            # storage layer raise a bare TypeError (regression).
+            raise CommandError(f"Invalid content type '{content_type}'; must be 'db' or 'media'.")
         self.storage = get_storage()
         files_attr = self.get_backup_attrs(options)
         if not self.quiet:

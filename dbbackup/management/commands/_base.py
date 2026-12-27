@@ -89,7 +89,10 @@ class BaseDbBackupCommand(BaseCommand):
         # --verbosity works regardless of the user's Django LOGGING
         # configuration. Only add one handler to avoid duplicates.
         for handler in self.logger.handlers:
-            if isinstance(handler, logging.StreamHandler):
+            # FileHandler subclasses StreamHandler; skip it so that only the
+            # console handler's level is adjusted (regression: --verbosity
+            # used to mutate a file handler's level as well).
+            if isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler):
                 handler.setLevel(level)
                 break
         else:
