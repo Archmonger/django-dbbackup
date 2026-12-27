@@ -18,8 +18,8 @@ Bootstrap once: `python -m pip install --upgrade pip hatch uv`
 | One Django version | `hatch test --include "django=5.1"` |
 | Single test file | `hatch test --python 3.12 tests/test_storage.py` |
 | Single test | `hatch test --python 3.12 -k test_backup_filter` |
-| Functional tests (live SQLite + PostgreSQL + MySQL) | `hatch run functional:all` |
-| Functional, one backend | `hatch run functional:sqlite --all` (also `:postgres`, `:mysql`) |
+| Functional tests (live SQLite + PostgreSQL + MySQL + MongoDB) | `hatch run functional:all` |
+| Functional, one backend | `hatch run functional:sqlite --all` (also `:postgres`, `:mysql`, `:mongo`) |
 | Lint/format check (the gate) | `hatch fmt --check` |
 | Auto-format | `hatch fmt` |
 | Docs build (strict) | `hatch run docs:build` |
@@ -33,7 +33,7 @@ Arguments after `hatch test ...` pass straight through to pytest.
 
 Measured expectations: ~615 unit tests per environment, ~4s each with a warm environment cache; full matrix ≈1 minute; functional suite 10–15s; docs build ~2s. NEVER CANCEL these commands — if something exceeds 60 seconds, investigate network connectivity instead of killing it.
 
-MySQL functional tests skip locally when no MySQL server is available, but fail on GitHub Actions.
+MySQL and MongoDB functional tests skip locally when no server is available, but fail on GitHub Actions. MongoDB also needs `mongodump`/`mongorestore` (MongoDB database tools) in `PATH`.
 
 ## Hard boundaries and guardrails
 
@@ -70,7 +70,7 @@ Read these only when relevant:
 
 - `docs/src/contributing.md` — full dev-environment and command reference (its Python-version and settings-path details are stale; this file wins).
 - `CHANGELOG.md` — complete change history; first stop for "was this fixed in version X?".
-- `scripts/sqlite_live_test.py`, `scripts/postgres_live_test.py`, `scripts/mysql_live_test.py` — how the functional live-DB cycles work (shared helpers in `scripts/_utils.py`).
+- `scripts/sqlite_live_test.py`, `scripts/postgres_live_test.py`, `scripts/mysql_live_test.py`, `scripts/mongo_live_test.py` — how the functional live-DB cycles work (shared helpers in `scripts/_utils.py`).
 - `.github/workflows/ci.yml` — the authoritative CI pipeline (jobs, matrices, publish chain).
 - `docs/src/configuration.md`, `docs/src/commands.md` — user-facing settings and command reference.
 - `.github/PULL_REQUEST_TEMPLATE.md` — the PR checklist.

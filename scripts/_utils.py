@@ -11,10 +11,11 @@ Usage:
     print(SYMS['PASS'], 'Test passed')
 
 Provided symbol keys:
-    PASS, FAIL, SUMMARY, TEST, SKIP, INFO, PG, MYSQL
+    PASS, FAIL, SUMMARY, TEST, SKIP, INFO, PG, MYSQL, MONGO
 
 The ``PG`` key is only used by the PostgreSQL live test; ``MYSQL`` is only
-used by the MySQL live test; others are shared.
+used by the MySQL live test; ``MONGO`` is only used by the MongoDB live
+test; others are shared.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ _EMOJI_SYMBOLS = {
     "INFO": "ℹ️",
     "PG": "🐘",
     "MYSQL": "🐬",
+    "MONGO": "🍃",
 }
 
 _ASCII_SYMBOLS = {
@@ -42,6 +44,7 @@ _ASCII_SYMBOLS = {
     "INFO": "INFO:",
     "PG": ">>",
     "MYSQL": ">>",
+    "MONGO": ">>",
 }
 
 

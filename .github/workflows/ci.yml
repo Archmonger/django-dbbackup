@@ -165,6 +165,64 @@ jobs:
             - run: psql -c "SELECT 1"
               env:
                   PGSERVICE: postgres
+
+            - name: Setup MongoDB (Ubuntu)
+              if: runner.os == 'Linux'
+              uses: supercharge/mongodb-github-action@v1.10.0
+              with:
+                  mongodb-version: "8.0"
+            - name: Setup MongoDB (Windows)
+              if: runner.os == 'Windows'
+              shell: pwsh
+              run: |
+                  $ErrorActionPreference = "Stop"
+                  $ver = "8.0.40"
+                  $pkg = "mongodb-windows-x86_64-$ver"
+                  $root = "mongodb-win32-x86_64-windows-$ver"
+                  $dest = Join-Path $env:RUNNER_TEMP "mongodb"
+                  Invoke-WebRequest -Uri "https://fastdl.mongodb.org/windows/$pkg.zip" -OutFile "$dest.zip"
+                  Expand-Archive -Path "$dest.zip" -DestinationPath $dest
+                  $bin = Join-Path $dest "$root\bin"
+                  Add-Content -Path $env:GITHUB_PATH -Value $bin
+                  $data = Join-Path $env:RUNNER_TEMP "mongodb-data"
+                  New-Item -ItemType Directory -Force -Path $data | Out-Null
+                  Start-Process -FilePath "$bin\mongod.exe" -ArgumentList "--dbpath", $data, "--port", "27017", "--bind_ip", "127.0.0.1" -WindowStyle Hidden
+                  $deadline = (Get-Date).AddMinutes(2)
+                  while ((Get-Date) -lt $deadline) {
+                      try {
+                          $client = New-Object Net.Sockets.TcpClient
+                          $client.Connect("127.0.0.1", 27017)
+                          $client.Close()
+                          break
+                      } catch {
+                          Start-Sleep -Seconds 2
+                      }
+                  }
+            - name: Install MongoDB database tools (Ubuntu)
+              if: runner.os == 'Linux'
+              run: |
+                  pkg=mongodb-database-tools-ubuntu2404-x86_64-100.14.0
+                  base=https://fastdl.mongodb.org/tools/db
+                  curl -fsSL "$base/$pkg.tgz" -o tools.tgz
+                  tar -xzf tools.tgz
+                  sudo install -m 0755 \
+                    "$pkg/bin/mongodump" \
+                    "$pkg/bin/mongorestore" \
+                    /usr/local/bin/
+            - name: Install MongoDB database tools (Windows)
+              if: runner.os == 'Windows'
+              shell: pwsh
+              run: |
+                  $ErrorActionPreference = "Stop"
+                  $pkg = "mongodb-database-tools-windows-x86_64-100.14.0"
+                  $url = "https://fastdl.mongodb.org/tools/db/$pkg.zip"
+                  $dest = Join-Path $env:RUNNER_TEMP "mongodb-database-tools"
+                  Invoke-WebRequest -Uri $url -OutFile "$dest.zip"
+                  Expand-Archive -Path "$dest.zip" -DestinationPath $dest
+                  $bin = Join-Path $dest "$pkg\bin"
+                  Add-Content -Path $env:GITHUB_PATH -Value $bin
+            - name: Check MongoDB tools
+              run: mongodump --version
             - name: Run functional tests
               run: hatch run functional:all -v
 

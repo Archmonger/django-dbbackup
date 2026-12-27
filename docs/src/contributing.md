@@ -34,10 +34,13 @@ cd django-dbbackup
 | `hatch run functional:sqlite --all`   | Run end-to-end SQLite backup and restore tests                  |
 | `hatch run functional:postgres --all` | Run end-to-end PostgreSQL tests using all compatible connectors |
 | `hatch run functional:mysql --all`    | Run end-to-end MySQL tests using all compatible connectors      |
+| `hatch run functional:mongo --all`    | Run end-to-end MongoDB tests using all compatible connectors    |
 
 !!! note
 
     The MySQL functional tests require a running MySQL server. If no server is available, they are skipped locally. On Linux, `mysqlclient` also requires MySQL client development headers (for example, `default-libmysqlclient-dev` on Debian/Ubuntu) so the functional environment can be created.
+
+    The MongoDB functional tests require a running MongoDB server and the MongoDB database tools (`mongodump`, `mongorestore`) in `PATH`. If no server is available, they are skipped locally.
 
 ??? question "What other arguments are available to me?"
 

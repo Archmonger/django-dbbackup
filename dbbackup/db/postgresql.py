@@ -33,9 +33,7 @@ _IDENTITY_STATEMENT_RE = re.compile(
     + rb"[ \t]+)DROP[ \t]+DEFAULT[ \t]*;",
     re.IGNORECASE,
 )
-_STOP_STATEMENT_RE = re.compile(
-    rb"^(?:CREATE|COPY|INSERT[ \t]+INTO)(?:[ \t]|$)", re.IGNORECASE
-)
+_STOP_STATEMENT_RE = re.compile(rb"^(?:CREATE|COPY|INSERT[ \t]+INTO)(?:[ \t]|$)", re.IGNORECASE)
 _DROP_IDENTITY_SUFFIX = b"DROP IDENTITY IF EXISTS;\n"
 
 
@@ -51,22 +49,11 @@ def _is_identifier_byte(value: int) -> bool:
 
 
 def _is_dollar_tag_start(value: int) -> bool:
-    return (
-        0x41 <= value <= 0x5A
-        or value == 0x5F
-        or 0x61 <= value <= 0x7A
-        or value >= 0x80
-    )
+    return 0x41 <= value <= 0x5A or value == 0x5F or 0x61 <= value <= 0x7A or value >= 0x80
 
 
 def _is_dollar_tag_byte(value: int) -> bool:
-    return (
-        0x30 <= value <= 0x39
-        or 0x41 <= value <= 0x5A
-        or value == 0x5F
-        or 0x61 <= value <= 0x7A
-        or value >= 0x80
-    )
+    return 0x30 <= value <= 0x39 or 0x41 <= value <= 0x5A or value == 0x5F or 0x61 <= value <= 0x7A or value >= 0x80
 
 
 def _dollar_quote_end(line: bytes, start: int) -> int | None:
@@ -213,9 +200,7 @@ def _identity_prelude_from_text_dump(dump) -> bytes:
 @contextmanager
 def _identity_prelude_file(prelude: bytes):
     """Write *prelude* to a temporary SQL file and yield its path."""
-    fd, path = tempfile.mkstemp(
-        prefix="dbbackup_identity_", suffix=".sql", dir=settings.TMP_DIR
-    )
+    fd, path = tempfile.mkstemp(prefix="dbbackup_identity_", suffix=".sql", dir=settings.TMP_DIR)
     try:
         with os.fdopen(fd, "wb") as prelude_file:
             prelude_file.write(prelude)
@@ -224,9 +209,8 @@ def _identity_prelude_file(prelude: bytes):
         try:
             os.unlink(path)
         except OSError:
-            logger.debug(
-                "Could not remove the identity prelude file %s", path, exc_info=True
-            )
+            logger.debug("Could not remove the identity prelude file %s", path, exc_info=True)
+
 
 # Connection options understood by the PostgreSQL command line tools, mapped to
 # the ``libpq`` environment variable carrying each one. It mirrors
@@ -388,8 +372,7 @@ class PgDumpConnector(BaseCommandDBConnector):
             return bool(row and row[0])
         except DjangoDBError:
             logger.warning(
-                "Could not check the target database for identity columns; "
-                "using the standard restore command.",
+                "Could not check the target database for identity columns; using the standard restore command.",
                 exc_info=True,
             )
             return False
@@ -425,9 +408,7 @@ class PgDumpConnector(BaseCommandDBConnector):
             # a leftover positional argument would be consumed by ``psql`` as
             # the login username whenever the URI has no user component.
             cmd = f"{self.restore_prefix} {cmd} {self.restore_suffix}"
-            stdout, stderr = self.run_command(
-                cmd, stdin=dump, env={**self.restore_env, **pg_env}
-            )
+            stdout, stderr = self.run_command(cmd, stdin=dump, env={**self.restore_env, **pg_env})
             return stdout, stderr
 
         # Run the generated statements and the dump in a single psql session, so
@@ -436,9 +417,7 @@ class PgDumpConnector(BaseCommandDBConnector):
         with _identity_prelude_file(prelude) as prelude_path:
             cmd += f" -f {shlex.quote(prelude_path)} -f -"
             cmd = f"{self.restore_prefix} {cmd} {self.restore_suffix}"
-            stdout, stderr = self.run_command(
-                cmd, stdin=dump, env={**self.restore_env, **pg_env}
-            )
+            stdout, stderr = self.run_command(cmd, stdin=dump, env={**self.restore_env, **pg_env})
             return stdout, stderr
 
 
@@ -592,31 +571,18 @@ class PgDumpBinaryConnector(PgDumpConnector):
 
     def _pg_options_single_transaction(self) -> bool:
         """Return whether restore options ask for a single transaction."""
-        return any(
-            option in ("-1", "--single-transaction")
-            for option in self._restore_option_tokens()
-        )
+        return any(option in ("-1", "--single-transaction") for option in self._restore_option_tokens())
 
     def _build_pg_restore_sql_cmd(self, pre_data: bool = False) -> str:
         """Build a ``pg_restore`` command which writes SQL to standard output."""
         cmd = []
         if self.restore_prefix:
-            cmd.extend(
-                self.restore_prefix
-                if isinstance(self.restore_prefix, list)
-                else [self.restore_prefix]
-            )
+            cmd.extend(self.restore_prefix if isinstance(self.restore_prefix, list) else [self.restore_prefix])
         if self.restore_cmd:
-            cmd.extend(
-                self.restore_cmd
-                if isinstance(self.restore_cmd, list)
-                else [self.restore_cmd]
-            )
+            cmd.extend(self.restore_cmd if isinstance(self.restore_cmd, list) else [self.restore_cmd])
         if self.restore_options:
             options = [
-                option
-                for option in self._get_restore_option_tokens()
-                if option not in ("-1", "--single-transaction")
+                option for option in self._get_restore_option_tokens() if option not in ("-1", "--single-transaction")
             ]
             if options:
                 cmd.append(self._format_options(options))
@@ -625,11 +591,7 @@ class PgDumpBinaryConnector(PgDumpConnector):
             # ``--single-transaction`` only wraps the generated SQL in
             # BEGIN/COMMIT. The prelude has to run in the same transaction as
             # the dump, so the psql invocation owns transaction handling.
-            options = [
-                option
-                for option in self._pg_options_tokens()
-                if option not in ("-1", "--single-transaction")
-            ]
+            options = [option for option in self._pg_options_tokens() if option not in ("-1", "--single-transaction")]
             if options:
                 cmd.append(self._format_options(options))
 
@@ -672,11 +634,7 @@ class PgDumpBinaryConnector(PgDumpConnector):
         with _identity_prelude_file(prelude) as prelude_path:
             cmd = []
             if self.restore_prefix:
-                cmd.extend(
-                    self.restore_prefix
-                    if isinstance(self.restore_prefix, list)
-                    else [self.restore_prefix]
-                )
+                cmd.extend(self.restore_prefix if isinstance(self.restore_prefix, list) else [self.restore_prefix])
             cmd.append(self.psql_cmd)
             cmd.append(cmd_part)
             cmd.extend(["--set", "ON_ERROR_STOP=on"])
@@ -690,9 +648,7 @@ class PgDumpBinaryConnector(PgDumpConnector):
                 )
             cmd.extend(["-f", shlex.quote(prelude_path), "-f", "-"])
 
-            stdout, _ = self.run_command(
-                " ".join(cmd), stdin=full_sql, env={**self.restore_env, **pg_env}
-            )
+            stdout, _ = self.run_command(" ".join(cmd), stdin=full_sql, env={**self.restore_env, **pg_env})
             return stdout
 
     def _restore_dump(self, dump: str):
@@ -739,9 +695,7 @@ class PgDumpBinaryConnector(PgDumpConnector):
                         )
                         dump.seek(0)
                     else:
-                        return self._restore_dump_with_identity_prelude(
-                            prelude, full_sql, cmd_part, pg_env
-                        )
+                        return self._restore_dump_with_identity_prelude(prelude, full_sql, cmd_part, pg_env)
 
         cmd = []
 
