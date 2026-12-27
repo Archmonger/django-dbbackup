@@ -1,7 +1,8 @@
 from io import BytesIO
 from shlex import split
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from django.db import Error as DjangoDBError
 from django.test import TestCase
 
 from dbbackup.db.mysql import MysqlDumpConnector
@@ -319,3 +320,90 @@ class MysqlDumpConnectorTest(TestCase):
         args = split(mock_restore_cmd.call_args[0][0])
         assert args[-1] == "mydb"
         assert args.index("--max_allowed_packet=64M") < args.index("mydb")
+
+    def test_create_dump_single_transaction_default(self, mock_dump_cmd):
+        """Default dumps run with --single-transaction and a bounded lock wait."""
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "mydb"
+        connector.create_dump()
+        args = split(mock_dump_cmd.call_args[0][0])
+        assert "--single-transaction" in args
+        assert "--init-command=SET SESSION lock_wait_timeout=300" in args
+
+    def test_create_dump_single_transaction_disabled(self, mock_dump_cmd):
+        connector = MysqlDumpConnector(single_transaction=False)
+        connector.settings["NAME"] = "mydb"
+        connector.create_dump()
+        args = split(mock_dump_cmd.call_args[0][0])
+        assert "--single-transaction" not in args
+        # The bounded lock wait still applies to locking dumps too.
+        assert "--init-command=SET SESSION lock_wait_timeout=300" in args
+
+    def test_create_dump_user_single_transaction_not_duplicated(self, mock_dump_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "mydb"
+        connector.dump_options = "--single-transaction"
+        connector.create_dump()
+        args = split(mock_dump_cmd.call_args[0][0])
+        assert args.count("--single-transaction") == 1
+
+    def test_create_dump_lock_tables_disables_single_transaction(self, mock_dump_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "mydb"
+        connector.dump_options = "--lock-tables"
+        connector.create_dump()
+        args = split(mock_dump_cmd.call_args[0][0])
+        assert "--single-transaction" not in args
+
+    def test_create_dump_lock_wait_timeout_none(self, mock_dump_cmd):
+        connector = MysqlDumpConnector(lock_wait_timeout=None)
+        connector.settings["NAME"] = "mydb"
+        connector.create_dump()
+        args = split(mock_dump_cmd.call_args[0][0])
+        assert not any(arg.startswith("--init-command=") for arg in args)
+
+    def test_create_dump_user_init_command_wins(self, mock_dump_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "mydb"
+        connector.dump_options = ["--init-command=SET SESSION sql_mode='ANSI'"]
+        connector.create_dump()
+        args = split(mock_dump_cmd.call_args[0][0])
+        inits = [arg for arg in args if arg.startswith("--init-command=")]
+        assert inits == ["--init-command=SET SESSION sql_mode='ANSI'"]
+
+    def test_engine_warning_for_non_transactional_tables(self, mock_dump_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "mydb"
+        mock_connection = MagicMock()
+        mock_connection.vendor = "mysql"
+        connector.connection = mock_connection
+        cursor = mock_connection.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = [("live_myisam", "MyISAM"), ("cache", "MEMORY")]
+        with self.assertLogs("dbbackup.command", level="WARNING") as captured:
+            connector.create_dump()
+        joined = "\n".join(captured.output)
+        assert "live_myisam (MyISAM)" in joined
+        assert "cache (MEMORY)" in joined
+
+    def test_engine_check_failure_is_not_fatal(self, mock_dump_cmd):
+        mock_dump_cmd.return_value = (BytesIO(b"foo"), BytesIO())
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "mydb"
+        mock_connection = MagicMock()
+        mock_connection.vendor = "mysql"
+        connector.connection = mock_connection
+        mock_connection.cursor.return_value.__enter__.return_value.execute.side_effect = DjangoDBError("boom")
+        with self.assertLogs("dbbackup.command", level="WARNING") as captured:
+            dump = connector.create_dump()
+        assert dump.read() == b"foo"
+        assert "Could not inspect storage engines" in "\n".join(captured.output)
+
+    def test_no_engine_warning_for_non_mysql(self, mock_dump_cmd):
+        connector = MysqlDumpConnector()
+        connector.settings["NAME"] = "mydb"
+        mock_connection = MagicMock()
+        mock_connection.vendor = "sqlite"
+        connector.connection = mock_connection
+        with self.assertNoLogs("dbbackup.command", level="WARNING"):
+            connector.create_dump()
+        mock_connection.cursor.assert_not_called()

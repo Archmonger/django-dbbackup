@@ -14,7 +14,15 @@ Don't forget to remove deprecated code on each major release!
 
 ## [Unreleased]
 
-- Nothing (yet)!
+### Added
+
+- MySQL dumps now run with `mysqldump --single-transaction` by default, giving transactional (InnoDB) tables a consistent snapshot without locking the database. Disable per connector with `SINGLE_TRANSACTION: False` in `DBBACKUP_CONNECTORS`; an explicit `--single-transaction` or `--lock-tables` in `DUMP_OPTIONS` still wins.
+- MySQL dumps bound the wait for table and metadata locks with `--init-command=SET SESSION lock_wait_timeout=...` (default 300 seconds, configurable with `LOCK_WAIT_TIMEOUT`, `None` disables) so a backup stalled behind a long-running writer fails fast instead of hanging. A user-provided `--init-command` in `DUMP_OPTIONS` takes precedence.
+- MySQL dumps warn (logger `dbbackup.command`) about tables whose storage engine does not participate in the `--single-transaction` snapshot, e.g. MyISAM or MEMORY tables.
+
+### Changed
+
+- Setting `SINGLE_TRANSACTION` on a connector that does not use it (SQLite, MongoDB, the plain Django connector) now emits a `UserWarning`.
 
 ## [5.4.7] - 2026-12-26
 

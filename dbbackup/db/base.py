@@ -111,6 +111,10 @@ class BaseDBConnector:
         "restore_suffix": "RESTORE_OPTIONS",
         "pg_options": "RESTORE_OPTIONS",
     }
+    #: Whether this connector honours the ``SINGLE_TRANSACTION`` connector
+    #: setting. Connectors which do not (SQLite, MongoDB, the plain Django
+    #: connector) warn when the setting is configured for them.
+    uses_single_transaction: ClassVar[bool] = False
 
     def __init__(self, database_name=None, **kwargs):
         from django.db import DEFAULT_DB_ALIAS, connections
@@ -123,6 +127,13 @@ class BaseDBConnector:
             setattr(self, attr_lower, value)
             if attr_lower in self._DEPRECATED_SETTINGS and value:
                 self._warn_deprecated_setting(attr_lower)
+        if not self.uses_single_transaction and any(key.lower() == "single_transaction" for key in kwargs):
+            warnings.warn(
+                "SINGLE_TRANSACTION is set for this connector but "
+                f"{type(self).__name__} does not use it; it only applies to the MySQL and PostgreSQL connectors.",
+                UserWarning,
+                stacklevel=3,
+            )
         for attr in self.MUTABLE_ATTRIBUTES:
             value = getattr(self, attr, None)
             if isinstance(value, dict):
