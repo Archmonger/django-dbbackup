@@ -178,10 +178,11 @@ jobs:
                   $ErrorActionPreference = "Stop"
                   $ver = "8.0.40"
                   $pkg = "mongodb-windows-x86_64-$ver"
+                  $root = "mongodb-win32-x86_64-windows-$ver"
                   $dest = Join-Path $env:RUNNER_TEMP "mongodb"
                   Invoke-WebRequest -Uri "https://fastdl.mongodb.org/windows/$pkg.zip" -OutFile "$dest.zip"
                   Expand-Archive -Path "$dest.zip" -DestinationPath $dest
-                  $bin = Join-Path $dest "$pkg\bin"
+                  $bin = Join-Path $dest "$root\bin"
                   Add-Content -Path $env:GITHUB_PATH -Value $bin
                   $data = Join-Path $env:RUNNER_TEMP "mongodb-data"
                   New-Item -ItemType Directory -Force -Path $data | Out-Null
