@@ -122,6 +122,8 @@ class MediabackupSymlinkTest(TestCase):
         """mediabackup must complete despite symlink cycles and broken
         symlinks in the media root (previously unhandled OSError /
         FileNotFoundError aborted the whole backup)."""
+        if os.name == "nt":
+            self.skipTest("Symlink creation requires elevated privileges on Windows")
         tmp = tempfile.mkdtemp(prefix="test-mediabackup-symlink-")
         self.addCleanup(shutil.rmtree, tmp, True)
         media_root = os.path.join(tmp, "media_root")

@@ -151,6 +151,9 @@ class DjangoConnector(BaseDBConnector):
             # Restore into the database this connector is bound to, not always "default".
             call_command("loaddata", temp_file_path, verbosity=0, database=self.database_name)
         finally:
-            # Best effort clean-up of temporary file
+            # Close before unlinking: Windows refuses to delete a file that is
+            # still open, and decoding can raise before the success-path
+            # close() above. close() is a no-op when already closed.
+            temp_file.close()
             with contextlib.suppress(OSError):
                 os.unlink(temp_file_path)

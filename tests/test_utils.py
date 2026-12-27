@@ -670,7 +670,9 @@ class EncryptFilePathContainmentTest(TestCase):
         encrypted.seek(0)
         assert encrypted.read() == b"CIPHERTEXT"
         encrypted.close()
-        assert name == "2026/05/backup.sql.gpg"
+        # encrypt_file() returns os.path.normpath()'d name, which uses the
+        # platform separator (backslashes on Windows).
+        assert name == os.path.normpath("2026/05/backup.sql.gpg")
 
     def test_binary_stream_without_mode_attribute(self):
         for stream in (io.BytesIO(b"sqlite-dump"), ContentFile(b"sqlite-dump")):
