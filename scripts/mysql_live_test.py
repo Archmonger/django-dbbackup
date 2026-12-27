@@ -43,6 +43,14 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import django
 from django.core.management import execute_from_command_line
 
+try:  # pragma: no cover - depends on the host environment
+    import MySQLdb  # noqa: F401
+except ImportError:  # pragma: no cover - dev hosts without mysqlclient
+    import pymysql
+
+    pymysql.version_info = (1, 4, 3, "final", 0)
+    pymysql.install_as_MySQLdb()
+
 GITHUB_ACTIONS: bool = os.getenv("GITHUB_ACTIONS", "false").lower() in ("true", "1", "yes")
 
 
@@ -394,6 +402,174 @@ class MySQLLiveTest:
         finally:
             self.mysql_runner.cleanup()
 
+    def _admin_session(self):
+        """Open a raw ``mysql`` client session on the test database.
+
+        Used to hold locks or uncommitted writes across connector calls: the
+        caller writes statements to ``stdin`` and commits/unlocks later.
+        """
+        runner = self.mysql_runner
+        cmd = runner.mysql_base_cmd + [runner.test_db_name]
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    @staticmethod
+    def _capture_command_warnings():
+        """Collect WARNING records emitted by the ``dbbackup.command`` logger."""
+        import logging
+
+        records = []
+
+        class _Handler(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
+
+        handler = _Handler()
+        logger = logging.getLogger("dbbackup.command")
+        logger.addHandler(handler)
+        return records, handler, logger
+
+    def run_single_transaction_regression_test(self):
+        """Regression test for the consistent-dump behaviour (issue #372).
+
+        Verifies against a live server that dumps run with ``--single-transaction``
+        and a bounded lock wait by default, that the snapshot excludes uncommitted
+        writes, that a blocked dump fails fast instead of hanging, that
+        non-transactional tables are reported, and that the opt-outs and the
+        user-provided ``--init-command`` behave as documented.
+        """
+        from dbbackup.db.exceptions import CommandConnectorError
+        from dbbackup.db.mysql import MysqlDumpConnector
+        from tests.testapp.models import CharModel, TextModel
+
+        self._log("Starting single-transaction regression test...")
+        runner = self.mysql_runner
+        char_table = CharModel._meta.db_table
+        sentinel = "snap42xyz"  # fits CharModel's max_length=10
+        try:
+            runner.setup_mysql()
+            self._configure_django()
+            self._create_test_data()
+
+            def spy_connector(**kwargs):
+                connector = MysqlDumpConnector(**kwargs)
+                captured = {}
+                real_run = connector.run_command
+
+                def spy(cmd, **run_kwargs):
+                    captured["cmd"] = cmd
+                    return real_run(cmd, **run_kwargs)
+
+                connector.run_command = spy
+                return connector, captured
+
+            # A: default dumps carry --single-transaction and the lock bound.
+            connector, captured = spy_connector()
+            connector.create_dump()
+            assert "--single-transaction" in captured["cmd"], captured["cmd"]
+            assert "lock_wait_timeout=300" in captured["cmd"], captured["cmd"]
+
+            # D: non-transactional tables are reported before the dump runs.
+            runner._run_command(
+                runner.mysql_base_cmd
+                + [
+                    "-e",
+                    f"CREATE TABLE IF NOT EXISTS {runner.test_db_name}.regress_myisam"
+                    " (id INT PRIMARY KEY) ENGINE=MyISAM;",
+                ],
+                capture_output=True,
+            )
+            records, handler, logger = self._capture_command_warnings()
+            try:
+                connector.create_dump()
+            finally:
+                logger.removeHandler(handler)
+            assert any("regress_myisam (MyISAM)" in message for message in records), records
+
+            # B: the snapshot excludes uncommitted writes; the old locking mode
+            # instead blocks behind the same writer and fails on the lock bound.
+            admin = self._admin_session()
+            try:
+                admin.stdin.write(f"BEGIN; INSERT INTO {char_table} (field) VALUES ('{sentinel}');\n")
+                admin.stdin.flush()
+                dump = connector.create_dump().read()
+                assert sentinel.encode() not in dump, "uncommitted row leaked into the snapshot"
+
+                old_mode, _ = spy_connector(single_transaction=False, lock_wait_timeout=3)
+                started = time.monotonic()
+                try:
+                    old_mode.create_dump()
+                    raise AssertionError("old locking mode should block behind the uncommitted write")
+                except CommandConnectorError as exc:
+                    assert "lock wait timeout" in str(exc).lower(), str(exc)
+                assert time.monotonic() - started < 15, "old mode did not fail on the lock bound"
+
+                admin.stdin.write("COMMIT;\n")
+                admin.stdin.flush()
+            finally:
+                admin.stdin.close()
+                admin.wait(timeout=10)
+            dump = connector.create_dump().read()
+            assert sentinel.encode() in dump, "committed row missing from the snapshot"
+
+            # C: a dump blocked behind LOCK TABLES fails fast on the lock bound.
+            admin = self._admin_session()
+            try:
+                admin.stdin.write(f"LOCK TABLES {char_table} WRITE;\n")
+                admin.stdin.flush()
+                fast, _ = spy_connector(lock_wait_timeout=3)
+                started = time.monotonic()
+                try:
+                    fast.create_dump()
+                    raise AssertionError("dump should fail behind LOCK TABLES WRITE")
+                except CommandConnectorError as exc:
+                    assert "lock wait timeout" in str(exc).lower(), str(exc)
+                elapsed = time.monotonic() - started
+                assert elapsed < 15, f"dump did not fail fast ({elapsed:.1f}s)"
+            finally:
+                admin.stdin.write("UNLOCK TABLES;\n")
+                admin.stdin.flush()
+                admin.stdin.close()
+                admin.wait(timeout=10)
+
+            # E: SINGLE_TRANSACTION=False opts out of the flag but keeps the bound
+            # and skips the engine check.
+            off, captured_off = spy_connector(single_transaction=False)
+            records, handler, logger = self._capture_command_warnings()
+            try:
+                off.create_dump()
+            finally:
+                logger.removeHandler(handler)
+            assert "--single-transaction" not in captured_off["cmd"], captured_off["cmd"]
+            assert "lock_wait_timeout=300" in captured_off["cmd"], captured_off["cmd"]
+            assert not records, records
+
+            # F: a user-provided --init-command replaces the lock bound.
+            user_init, captured_user = spy_connector(dump_options=["--init-command=SET SESSION sql_mode='ANSI'"])
+            user_init.create_dump()
+            assert "sql_mode" in captured_user["cmd"], captured_user["cmd"]
+            assert "lock_wait_timeout" not in captured_user["cmd"], captured_user["cmd"]
+
+            # G: dump -> delete -> restore round trip through the connector.
+            # (Check B committed one extra CharModel row, so compare against the
+            # counts captured before the dump instead of fixed numbers.)
+            expected_char = CharModel.objects.count()
+            expected_text = TextModel.objects.count()
+            dump = connector.create_dump()
+            CharModel.objects.all().delete()
+            TextModel.objects.all().delete()
+            connector.restore_dump(dump)
+            assert CharModel.objects.count() == expected_char, "CharModel rows not restored"
+            assert TextModel.objects.count() == expected_text, "TextModel rows not restored"
+
+        except Exception as e:
+            self._log(f"{SYMBOL_FAIL} {self.connector_name} single-transaction regression FAILED: {e}")
+            return False
+        finally:
+            runner.cleanup()
+
+        self._log(f"{SYMBOL_PASS} {self.connector_name} single-transaction regression PASSED")
+        return True
+
 
 def _connector_test_entry(connector_name: str, verbose: bool):  # pragma: no cover - executed in subprocess
     """Subprocess entry point to run a single connector test.
@@ -407,6 +583,8 @@ def _connector_test_entry(connector_name: str, verbose: bool):  # pragma: no cov
     if result == "skipped":
         sys.exit(2)  # Special exit code for skipped
     elif not result:
+        sys.exit(1)
+    if not test_runner.run_single_transaction_regression_test():
         sys.exit(1)
 
 
