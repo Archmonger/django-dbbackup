@@ -374,3 +374,25 @@ class BaseCommandDBConnectorTest(TestCase):
 
         formatted = BaseCommandDBConnector._format_options(["--no-owner", "--role=my role"])
         assert _split_command(formatted) == ["--no-owner", "--role=my role"]
+
+
+class SingleTransactionSettingTest(TestCase):
+    """SINGLE_TRANSACTION only applies to the MySQL and PostgreSQL connectors."""
+
+    def test_warning_when_connector_ignores_setting(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            BaseDBConnector(single_transaction=True)
+        assert len(caught) == 1
+        assert issubclass(caught[0].category, UserWarning)
+        assert "does not use it" in str(caught[0].message)
+
+    def test_no_warning_for_connectors_that_use_it(self):
+        from dbbackup.db.mysql import MysqlDumpConnector
+        from dbbackup.db.postgresql import PgDumpConnector
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            MysqlDumpConnector(single_transaction=True)
+            PgDumpConnector(single_transaction=True)
+        assert not caught

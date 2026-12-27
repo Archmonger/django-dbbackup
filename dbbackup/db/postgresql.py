@@ -331,6 +331,7 @@ class PgDumpConnector(BaseCommandDBConnector):
     dump_cmd = "pg_dump"
     restore_cmd = "psql"
     single_transaction = True
+    uses_single_transaction = True
     drop = True
     if_exists = True
     schemas: ClassVar[list[str] | None] = []

@@ -119,7 +119,30 @@ In-memory databases are **not** dumpable with it. Since it works by copying the 
 
 #### Settings
 
-MySQL connectors do not define any configurable settings beyond the common settings documented above.
+| Setting             | Description                                                                                                                                                                                                                                              | Default |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `SINGLE_TRANSACTION` | Dump with `mysqldump --single-transaction`, giving transactional (InnoDB) tables a consistent snapshot without locking the database. Set to `False` to restore the old locking behaviour.                                                                | `True`  |
+| `LOCK_WAIT_TIMEOUT`  | Seconds `mysqldump` may wait for a table or metadata lock before failing, applied as `--init-command=SET SESSION lock_wait_timeout=...` so a backup stalled behind a long-running writer fails fast instead of hanging. Set to `None` to disable. | `300`   |
+
+Both settings are configured per connector in `DBBACKUP_CONNECTORS`, for example:
+
+```python
+DBBACKUP_CONNECTORS = {
+    "default": {
+        "SINGLE_TRANSACTION": True,
+        "LOCK_WAIT_TIMEOUT": 60,
+    },
+}
+```
+
+Notes on the interaction with `DUMP_OPTIONS`:
+
+- An explicit `--single-transaction` or `--skip-single-transaction` in `DUMP_OPTIONS` wins over the default; the flag is never added twice.
+- `--single-transaction` is mutually exclusive with `--lock-tables` and `--lock-all-tables`, so an explicit locking option disables it.
+- A user-provided `--init-command` (or `--init-command-add`) in `DUMP_OPTIONS` replaces the `lock_wait_timeout` bound, because `mysqldump`'s `--init-command` resets any previously defined init command.
+- `SINGLE_TRANSACTION` and `LOCK_WAIT_TIMEOUT` only apply to the MySQL and PostgreSQL connectors; setting them on another connector emits a `UserWarning`.
+
+When `SINGLE_TRANSACTION` is active, the connector inspects `information_schema.TABLES` before dumping and logs a warning (logger `dbbackup.command`) listing tables whose storage engine does not participate in the snapshot (e.g. MyISAM or MEMORY), since those tables may be dumped inconsistently.
 
 However, note that when the common `EXCLUDE` setting is configured in your Django database, each table name is passed to `mysqldump` as `--ignore-table=<database>.<table>`, so the values should be plain table
 names from the target database.
