@@ -1,0 +1,528 @@
+"""MongoDB Live Functional Test Script for django-dbbackup
+
+Usage:
+    python scripts/mongo_live_test.py [--verbose]
+    python scripts/mongo_live_test.py --connector MongoDumpConnector
+    python scripts/mongo_live_test.py --all
+
+It provides end-to-end validation of MongoDB backup/restore functionality using the
+available connectors and mirrors the visual layout & summary style of the SQLite,
+PostgreSQL and MySQL live tests for consistency.
+
+The test data is created and verified through direct pymongo calls because the
+repository does not ship a MongoDB ORM backend; the backup/restore cycle itself
+runs through the regular ``dbbackup``/``dbrestore`` management commands with
+``MongoDumpConnector``.
+
+Exit code 0 on success (all tested connectors passed), 1 on failure, 2 when
+the test was skipped (MongoDB server or tools unavailable outside CI).
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from multiprocessing import Process
+from pathlib import Path
+
+import django
+import pymongo
+from django.core.management import execute_from_command_line
+
+from scripts._utils import get_symbols
+
+_SYMS = get_symbols()
+SYMBOL_PASS = _SYMS["PASS"]
+SYMBOL_FAIL = _SYMS["FAIL"]
+SYMBOL_SUMMARY = _SYMS["SUMMARY"]
+SYMBOL_MONGO = _SYMS["MONGO"]
+SYMBOL_TEST = _SYMS["TEST"]
+SYMBOL_SKIP = _SYMS["SKIP"]
+SYMBOL_INFO = _SYMS["INFO"]
+
+# Available MongoDB connectors
+MONGO_CONNECTORS = [
+    "MongoDumpConnector",
+]
+
+# Collections used for the test data, mirroring the CharModel/TextModel models
+# used by the other live test scripts.
+CHAR_COLLECTION = "charmodel"
+TEXT_COLLECTION = "textmodel"
+
+# Add parent directory to path to import Django modules
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+
+GITHUB_ACTIONS: bool = os.getenv("GITHUB_ACTIONS", "false").lower() in (
+    "true",
+    "1",
+    "yes",
+)
+
+
+class MongoDBTestRunner:
+    """Manages a test database on the existing MongoDB instance."""
+
+    def __init__(self, verbose=False):
+        self.verbose = verbose
+        self.temp_dir = None
+        self.test_db_name = f"dbbackup_test_{int(time.time())}"
+        # Allow environment overrides so CI or developers can point at
+        # an existing server without editing the script.
+        self.host = os.getenv("MONGO_HOST", "127.0.0.1")
+        self.port = int(os.getenv("MONGO_PORT", "27017"))
+        # Optional credentials for authentication-enabled deployments.
+        self.user = os.getenv("MONGO_USER") or None
+        self.password = os.getenv("MONGO_PASSWORD") or None
+        self.client = None
+        self.db_created = False
+
+    def _log(self, message):
+        """Log a message if verbose mode is enabled."""
+        if self.verbose:
+            print(f"[MongoDB Test] {message}")
+
+    def _run_command(self, cmd, check=True, capture_output=False, **kwargs):
+        """Run a command and optionally check for errors."""
+        self._log(f"Running: {' '.join(cmd)}")
+
+        result = subprocess.run(
+            cmd, capture_output=capture_output, text=True, check=False, **kwargs
+        )
+        if check and result.returncode != 0:
+            error_msg = (
+                f"Command failed with exit code {result.returncode}: {' '.join(cmd)}"
+            )
+            if capture_output:
+                if result.stdout:
+                    error_msg += f"\nSTDOUT: {result.stdout}"
+                if result.stderr:
+                    error_msg += f"\nSTDERR: {result.stderr}"
+            raise RuntimeError(error_msg)
+        return result
+
+    def setup_mongo(self):
+        """Set up a test database on the existing MongoDB instance."""
+
+        if not shutil.which("mongodump") or not shutil.which("mongorestore"):
+            install_instructions = ""
+            if os.name == "posix":
+                install_instructions = (
+                    "\nInstall by running 'sudo apt install mongodb-database-tools'\n"
+                    "... or download the tools from https://www.mongodb.com/try/download/database-tools "
+                    "and ensure mongodump and mongorestore are in your PATH."
+                )
+            elif os.name == "nt":
+                install_instructions = (
+                    "\nInstall the MongoDB database tools from "
+                    "https://www.mongodb.com/try/download/database-tools "
+                    "and ensure mongodump and mongorestore are in your PATH."
+                )
+            raise RuntimeError(
+                f"MongoDB client tools (mongodump, mongorestore) are not installed!{install_instructions}"
+            )
+
+        self._log("Setting up test database...")
+        self.temp_dir = tempfile.mkdtemp(prefix="dbbackup_mongo_")
+        try:
+            self._connect()
+        except Exception as e:
+            self.cleanup()
+            raise RuntimeError(f"Failed to set up MongoDB: {e}") from e
+
+    def _connect(self):
+        """Connect to the MongoDB server and verify it responds."""
+        self._log(f"Connecting to MongoDB at {self.host}:{self.port}...")
+        try:
+            self.client = pymongo.MongoClient(
+                host=self.host,
+                port=self.port,
+                username=self.user,
+                password=self.password,
+                serverSelectionTimeoutMS=5000,
+            )
+            self.client.admin.command("ping")
+        except pymongo.errors.PyMongoError as exc:
+            raise RuntimeError(
+                f"Could not connect to MongoDB at {self.host}:{self.port}. Ensure the server is running "
+                "and environment vars MONGO_HOST / MONGO_PORT / MONGO_USER / MONGO_PASSWORD are correct."
+            ) from exc
+        self.db_created = True
+        self._log("Successfully connected to MongoDB")
+
+    def get_database_config(self):
+        """Get Django database configuration for the test MongoDB instance.
+
+        The ENGINE only needs to be an importable Django backend: the ORM is
+        never queried against MongoDB (test data goes through pymongo), and
+        the connector is forced to ``MongoDumpConnector`` via the CONNECTOR
+        environment variable. The connector reads NAME/HOST/PORT/USER/
+        PASSWORD from the database settings, which is all mongodump and
+        mongorestore need.
+        """
+        return {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": self.test_db_name,
+            "USER": self.user or "",
+            "PASSWORD": self.password or "",
+            "HOST": self.host,
+            "PORT": self.port,
+        }
+
+    def drop_test_database(self):
+        """Drop the test database entirely (MongoDB's native 'clear')."""
+        if self.client is not None:
+            self.client.drop_database(self.test_db_name)
+            self._log(f"Dropped test database: {self.test_db_name}")
+
+    def collection_count(self, collection):
+        """Return the document count of a collection in the test database."""
+        return self.client[self.test_db_name][collection].count_documents({})
+
+    def cleanup(self):
+        """Clean up the test database and temporary files."""
+        self._log("Cleaning up test database...")
+
+        if self.client is not None:
+            try:
+                self.drop_test_database()
+            except Exception as e:
+                self._log(f"Warning: Failed to drop test database: {e}")
+            try:
+                self.client.close()
+            except Exception:
+                pass
+            self.client = None
+
+        if self.temp_dir and os.path.exists(self.temp_dir):
+            shutil.rmtree(self.temp_dir)
+
+
+class MongoLiveTest:
+    """Runs live tests against MongoDB connectors."""
+
+    def __init__(self, connector_name="MongoDumpConnector", verbose=False):
+        self.connector_name = connector_name
+        self.verbose = verbose
+        self.mongo_runner = MongoDBTestRunner(verbose=verbose)
+
+    def _log(self, message):
+        """Log a message if verbose mode is enabled."""
+        if self.verbose:
+            print(f"[Live Test] {message}")
+
+    def _configure_django(self):
+        """Configure Django with the test MongoDB database."""
+        # Configure Django settings
+        os.environ.setdefault("DJANGO_SETTINGS_MODULE", "tests.settings")
+
+        # Override database settings
+        db_config = self.mongo_runner.get_database_config()
+        os.environ.update(
+            {
+                "DB_ENGINE": db_config["ENGINE"],
+                "DB_NAME": db_config["NAME"],
+                "DB_USER": db_config["USER"],
+                "DB_HOST": db_config["HOST"],
+            }
+        )
+        # Only set password if it exists
+        if db_config["PASSWORD"]:
+            os.environ["DB_PASSWORD"] = db_config["PASSWORD"]
+        # Set port as string
+        os.environ["DB_PORT"] = str(db_config["PORT"])
+
+        # Set connector
+        os.environ["CONNECTOR"] = f"dbbackup.db.mongodb.{self.connector_name}"
+
+        # Configure storage for backups - use unique directory per test
+        backup_dir = os.path.join(str(self.mongo_runner.temp_dir), "backups")
+        os.makedirs(backup_dir, exist_ok=True)
+        os.environ.update(
+            {
+                "STORAGE": "django.core.files.storage.FileSystemStorage",
+                "STORAGE_LOCATION": backup_dir,
+                "STORAGE_OPTIONS": f"location={backup_dir}",
+                "MEDIA_ROOT": os.path.join(str(self.mongo_runner.temp_dir), "media"),
+            }
+        )
+
+        # Setup Django only if not already configured
+        if not django.apps.apps.ready:
+            django.setup()
+
+    def _create_test_data(self):
+        """Create test data in the database."""
+        self._log("Creating test data...")
+
+        db = self.mongo_runner.client[self.mongo_runner.test_db_name]
+        db[CHAR_COLLECTION].insert_one({"field": "test_char"})
+        db[TEXT_COLLECTION].insert_one({"field": "test text content for backup"})
+
+        self._log(f"Created {CHAR_COLLECTION} document: test_char")
+        self._log(f"Created {TEXT_COLLECTION} document: test text content for backup")
+
+    def _verify_test_data(self):
+        """Verify that test data exists and matches expectations."""
+        char_count = self.mongo_runner.collection_count(CHAR_COLLECTION)
+        text_count = self.mongo_runner.collection_count(TEXT_COLLECTION)
+
+        self._log(f"Found {char_count} {CHAR_COLLECTION} documents")
+        self._log(f"Found {text_count} {TEXT_COLLECTION} documents")
+
+        if char_count != 1 or text_count != 1:
+            raise AssertionError(
+                f"Expected 1 document in each collection, found {char_count} {CHAR_COLLECTION} and {text_count} {TEXT_COLLECTION}"
+            )
+
+        db = self.mongo_runner.client[self.mongo_runner.test_db_name]
+        char_doc = db[CHAR_COLLECTION].find_one()
+        text_doc = db[TEXT_COLLECTION].find_one()
+
+        if char_doc.get("field") != "test_char":
+            raise AssertionError(
+                f"{CHAR_COLLECTION} field mismatch: expected 'test_char', got '{char_doc.get('field')}'"
+            )
+
+        if text_doc.get("field") != "test text content for backup":
+            raise AssertionError(
+                f"{TEXT_COLLECTION} field mismatch: expected 'test text content for backup', got '{text_doc.get('field')}'"
+            )
+
+        self._log("Test data verification passed")
+
+    def run_backup_restore_test(self):
+        """Run a complete backup and restore test cycle."""
+        self._log(f"Starting backup/restore test with {self.connector_name}")
+
+        try:
+            # Setup MongoDB
+            self.mongo_runner.setup_mongo()
+
+            # Configure Django
+            self._configure_django()
+
+            # Create test data
+            self._create_test_data()
+
+            # Run backup
+            self._log("Running database backup...")
+            execute_from_command_line(["", "dbbackup", "--noinput"])
+
+            # Create media files and backup
+            media_dir = os.environ["MEDIA_ROOT"]
+            os.makedirs(media_dir, exist_ok=True)
+
+            # Create test media files
+            test_file = os.path.join(media_dir, "test.txt")
+            with open(test_file, "w") as f:
+                f.write("test content")
+
+            self._log("Running media backup...")
+            execute_from_command_line(["", "mediabackup", "--noinput"])
+
+            # Clear test data
+            self._log("Clearing test data...")
+            self.mongo_runner.drop_test_database()
+
+            # Remove media files
+            if os.path.exists(test_file):
+                os.remove(test_file)
+
+            # Verify data is cleared
+            if self.mongo_runner.client[
+                self.mongo_runner.test_db_name
+            ].list_collection_names():
+                raise AssertionError("Test data was not properly cleared")
+            if os.path.exists(test_file):
+                raise AssertionError("Media files were not properly cleared")
+            self._log("Test data cleared successfully")
+
+            # Run restore
+            self._log("Running database restore...")
+            execute_from_command_line(["", "dbrestore", "--noinput"])
+
+            self._log("Running media restore...")
+            execute_from_command_line(["", "mediarestore", "--noinput"])
+
+            # Verify restored data
+            self._verify_test_data()
+
+            # Verify restored media
+            if not os.path.exists(test_file):
+                raise AssertionError(f"Media file not restored: {test_file}")
+
+            with open(test_file) as f:
+                content = f.read()
+                if content != "test content":
+                    raise AssertionError(
+                        f"Media file content mismatch: expected 'test content', got '{content}'"
+                    )
+
+            self._log(f"{SYMBOL_PASS} {self.connector_name} backup/restore test PASSED")
+            return True
+
+        except RuntimeError as e:
+            if "Could not connect to MongoDB" in str(
+                e
+            ) or "MongoDB client tools" in str(e):
+                self._log(f"MongoDB not available, skipping test: {e}")
+                return False if GITHUB_ACTIONS else "skipped"
+            else:
+                self._log(
+                    f"{SYMBOL_FAIL} {self.connector_name} backup/restore test FAILED: {e}"
+                )
+                return False
+        except Exception as e:
+            self._log(
+                f"{SYMBOL_FAIL} {self.connector_name} backup/restore test FAILED: {e}"
+            )
+            return False
+
+        finally:
+            self.mongo_runner.cleanup()
+
+
+def _connector_test_entry(
+    connector_name: str, verbose: bool
+):  # pragma: no cover - executed in subprocess
+    """Subprocess entry point to run a single connector test.
+
+    Needs to be at module top-level so it can be imported/pickled on Windows
+    (the 'spawn' start method). Exits with status code 1 if the test fails,
+    2 if the test is skipped.
+    """
+    test_runner = MongoLiveTest(connector_name, verbose)
+    result = test_runner.run_backup_restore_test()
+    if result == "skipped":
+        sys.exit(2)  # Special exit code for skipped
+    elif not result:
+        sys.exit(1)
+
+
+def run_single_connector_test(connector_name, verbose=False):
+    """Run a test for a single connector in isolation using a subprocess.
+
+    On Windows, multiprocessing with nested (local) functions fails because they
+    are not picklable under the 'spawn' start method. We therefore provide a
+    top-level function as the process target. If an unexpected multiprocessing
+    failure occurs on Windows (e.g., permissions), we gracefully fall back to
+    in-process execution to avoid masking all connector results.
+    """
+
+    # Normal path: run in a separate process for isolation
+    def _run_subprocess():  # local helper kept simple; not used as target
+        process_local = Process(
+            target=_connector_test_entry, args=(connector_name, verbose)
+        )
+        process_local.start()
+        process_local.join()
+        return process_local
+
+    try:
+        process = _run_subprocess()
+        if process.exitcode is None:
+            return False
+        if process.exitcode == 2:
+            return "skipped"
+        if process.exitcode != 0 and os.name == "nt":  # Fallback path on Windows
+            # Retry in-process so at least we capture a meaningful failure message
+            test_runner = MongoLiveTest(connector_name, verbose)
+            return test_runner.run_backup_restore_test()
+        return process.exitcode == 0
+    except AttributeError as exc:  # Defensive: pickling or spawn related
+        if os.name == "nt":
+            print(
+                f"{SYMBOL_FAIL} Multiprocessing issue on Windows ({exc}); running in-process instead."
+            )
+            test_runner = MongoLiveTest(connector_name, verbose)
+            return test_runner.run_backup_restore_test()
+        raise
+
+
+def _run_all(connectors, verbose: bool) -> int:
+    """Run tests for all connectors."""
+    overall_success = True
+    results = {}
+    skipped_count = 0
+
+    for connector in connectors:
+        print(f"\n{SYMBOL_TEST} Testing {connector}...")
+        result = run_single_connector_test(connector, verbose=verbose)
+
+        if result == "skipped":
+            passed = "skipped"
+            status = f"{SYMBOL_SKIP}  SKIPPED"
+            skipped_count += 1
+        elif result:
+            passed = True
+            status = f"{SYMBOL_PASS} PASSED"
+        else:
+            passed = False
+            status = f"{SYMBOL_FAIL} FAILED"
+            overall_success = False
+
+        results[connector] = passed
+        print(f"  {connector}: {status}")
+
+    # Summary
+    print(f"\n{SYMBOL_SUMMARY} MongoDB Connector Test Summary")
+    for connector, passed in results.items():
+        if passed == "skipped":
+            status = SYMBOL_SKIP
+        elif passed:
+            status = SYMBOL_PASS
+        else:
+            status = SYMBOL_FAIL
+        print(f"  {status} {connector}")
+
+    if skipped_count == len(connectors):
+        print(f"  {SYMBOL_INFO}  All tests skipped (MongoDB not available)")
+        return 0  # Don't fail if MongoDB is not available
+
+    return 0 if overall_success else 1
+
+
+def main():
+    """Main entry point for the script."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Run live MongoDB tests for django-dbbackup"
+    )
+    parser.add_argument(
+        "--connector",
+        default="MongoDumpConnector",
+        choices=MONGO_CONNECTORS,
+        help="MongoDB connector to test (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--verbose", "-v", action="store_true", help="Enable verbose output"
+    )
+    parser.add_argument(
+        "--all", action="store_true", help="Test all MongoDB connectors"
+    )
+
+    args = parser.parse_args()
+
+    print(f"{SYMBOL_MONGO} Starting MongoDB Live Tests for django-dbbackup (Isolated)")
+
+    if args.all:
+        return _run_all(MONGO_CONNECTORS, args.verbose)
+
+    # Run single connector test
+    result = run_single_connector_test(args.connector, verbose=args.verbose)
+
+    if result == "skipped":
+        return 2  # Special exit code for skipped
+    elif result:
+        return 0
+    else:
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover - executed as script
+    sys.exit(main())

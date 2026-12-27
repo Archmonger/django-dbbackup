@@ -180,6 +180,7 @@ extra-dependencies = [
   "django",
   "psycopg2-binary",
   "mysqlclient",
+  "pymongo",
 ]
 
 [tool.hatch.envs.functional.env-vars]
@@ -195,10 +196,12 @@ all = [
   "hatch run functional:sqlite --all {args}",
   "hatch run functional:postgres --all {args}",
   "hatch run functional:mysql --all {args}",
+  "hatch run functional:mongo --all {args}",
 ]
 sqlite = ["python scripts/sqlite_live_test.py {args}"]
 postgres = ["python scripts/postgres_live_test.py {args}"]
 mysql = ["python scripts/mysql_live_test.py {args}"]
+mongo = ["python scripts/mongo_live_test.py {args}"]
 
 # >>> Generic Tools <<<
 
